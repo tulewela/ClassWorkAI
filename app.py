@@ -1,7 +1,9 @@
 import streamlit as st
+import streamlit.components.v1 as components
 import random
 import os
-import time
+import base64
+import io
 from datetime import datetime
 from PIL import Image
 from transformers import pipeline
@@ -145,6 +147,144 @@ def get_shared_rooms():
 
 shared_rooms = get_shared_rooms()
 
+# Browser-Komponente für Bildschirmfreigabe + 10-Sekunden-Frame-Capture (ohne Datei-Upload)
+def screen_share_10s_component():
+    html_code = """
+    <div style="font-family: sans-serif; padding: 8px 0;">
+      <button id="startShareBtn" style="
+        background-color: #7AC4C3;
+        color: #FFFFFF;
+        border: 2px solid #3B9392;
+        border-radius: 14px;
+        padding: 12px 20px;
+        font-size: 16px;
+        font-weight: 700;
+        cursor: pointer;
+      ">🖥️ Bildschirm teilen</button>
+      <button id="stopShareBtn" style="
+        display: none;
+        background-color: #E53E3E;
+        color: #FFFFFF;
+        border: none;
+        border-radius: 14px;
+        padding: 12px 20px;
+        font-size: 16px;
+        font-weight: 700;
+        cursor: pointer;
+        margin-left: 8px;
+      ">⏹️ Freigabe beenden</button>
+      <div id="shareStatus" style="margin-top: 10px; font-size: 14px; color: #2D3748;">
+        Bereit – Klicke auf „Bildschirm teilen“ und bestätige die Freigabe.
+      </div>
+      <video id="screenVideo" autoplay playsinline muted style="display:none;"></video>
+      <canvas id="frameCanvas" style="display:none;"></canvas>
+    </div>
+
+    <script>
+      const sendToStreamlit = (data) => {
+        window.parent.postMessage({
+          isStreamlitMessage: true,
+          type: "streamlit:setComponentValue",
+          value: data
+        }, "*");
+      };
+
+      window.parent.postMessage({
+        isStreamlitMessage: true,
+        type: "streamlit:componentReady",
+        apiVersion: 1
+      }, "*");
+
+      const startBtn = document.getElementById("startShareBtn");
+      const stopBtn = document.getElementById("stopShareBtn");
+      const statusEl = document.getElementById("shareStatus");
+      const videoEl = document.getElementById("screenVideo");
+      const canvasEl = document.getElementById("frameCanvas");
+
+      let mediaStream = null;
+      let captureTimer = null;
+      let tickCounter = 0;
+
+      function captureAndSendFrame() {
+        if (!mediaStream || videoEl.readyState < 2) return;
+        const w = videoEl.videoWidth;
+        const h = videoEl.videoHeight;
+        if (!w || !h) return;
+
+        // Auf max. 960px Breite skalieren, damit die Übertragung schnell bleibt
+        const maxW = 960;
+        const scale = w > maxW ? maxW / w : 1;
+        canvasEl.width = Math.floor(w * scale);
+        canvasEl.height = Math.floor(h * scale);
+
+        const ctx = canvasEl.getContext("2d");
+        ctx.drawImage(videoEl, 0, 0, canvasEl.width, canvasEl.height);
+        const dataUrl = canvasEl.toDataURL("image/jpeg", 0.7);
+        tickCounter += 1;
+
+        statusEl.textContent = "🟢 Live-Übertragung aktiv – Check #" + tickCounter + " gesendet (alle 10 Sek.)";
+        sendToStreamlit({
+          tick: tickCounter,
+          ts: Date.now(),
+          image: dataUrl
+        });
+      }
+
+      function stopSharing() {
+        if (captureTimer) {
+          clearInterval(captureTimer);
+          captureTimer = null;
+        }
+        if (mediaStream) {
+          mediaStream.getTracks().forEach(t => t.stop());
+          mediaStream = null;
+        }
+        startBtn.style.display = "inline-block";
+        stopBtn.style.display = "none";
+        statusEl.textContent = "Bildschirmfreigabe beendet.";
+      }
+
+      startBtn.addEventListener("click", async () => {
+        const confirmed = window.confirm("Möchtest du deinen Bildschirm jetzt wirklich teilen? Alle 10 Sekunden wird automatisch geprüft.");
+        if (!confirmed) {
+          statusEl.textContent = "Freigabe abgebrochen.";
+          return;
+        }
+
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+          statusEl.textContent = "⚠️ Dieser Browser unterstützt getDisplayMedia hier nicht (z. B. iPadOS-Browser). Bitte auf einem Desktop-Browser testen.";
+          return;
+        }
+
+        try {
+          mediaStream = await navigator.mediaDevices.getDisplayMedia({
+            video: { frameRate: 5 },
+            audio: false
+          });
+
+          const [track] = mediaStream.getVideoTracks();
+          if (track) {
+            track.addEventListener("ended", stopSharing);
+          }
+
+          videoEl.srcObject = mediaStream;
+          await videoEl.play();
+
+          startBtn.style.display = "none";
+          stopBtn.style.display = "inline-block";
+          statusEl.textContent = "🟢 Bildschirm geteilt – erster Check in 10 Sekunden...";
+
+          captureTimer = setInterval(captureAndSendFrame, 10000);
+        } catch (err) {
+          statusEl.textContent = "Freigabe nicht gestartet oder abgelehnt.";
+        }
+      });
+
+      stopBtn.addEventListener("click", stopSharing);
+    </script>
+    """
+    return components.html(html_code, height=130, key="screen_share_10s_comp")
+
 # Session State Initialisierung
 if "page" not in st.session_state:
     st.session_state.page = "home"
@@ -167,14 +307,11 @@ if "confirm_leave" not in st.session_state:
 if "confirm_kick_dash" not in st.session_state:
     st.session_state.confirm_kick_dash = False
 
-if "confirm_share_screen" not in st.session_state:
-    st.session_state.confirm_share_screen = False
+if "last_processed_tick" not in st.session_state:
+    st.session_state.last_processed_tick = 0
 
-if "screen_sharing_active" not in st.session_state:
-    st.session_state.screen_sharing_active = False
-
-if "last_auto_check_time" not in st.session_state:
-    st.session_state.last_auto_check_time = 0.0
+if "last_student_feedback" not in st.session_state:
+    st.session_state.last_student_feedback = None
 
 if "selected_student" not in st.session_state:
     st.session_state.selected_student = "Anna S."
@@ -262,7 +399,7 @@ if st.session_state.page == "home":
 
 
 # ==========================================
-# 2. SCHÜLER-ANSICHT (RAUM BEITRETEN & BILDSCHIRM-CHECK)
+# 2. SCHÜLER-ANSICHT (RAUM BEITRETEN & BILDSCHIRM-TEILEN)
 # ==========================================
 elif st.session_state.page == "student_join":
     col_t1, col_t2, col_t3 = st.columns([1, 7, 3])
@@ -299,8 +436,8 @@ elif st.session_state.page == "student_join":
                         del shared_rooms[r_code][s_name]
                     st.session_state.student_joined_room = None
                     st.session_state.student_joined_name = None
-                    st.session_state.screen_sharing_active = False
-                    st.session_state.confirm_share_screen = False
+                    st.session_state.last_processed_tick = 0
+                    st.session_state.last_student_feedback = None
                     if "room" in st.query_params:
                         del st.query_params["room"]
                     if "student" in st.query_params:
@@ -342,6 +479,8 @@ elif st.session_state.page == "student_join":
                                 }
                             st.session_state.student_joined_room = user_code
                             st.session_state.student_joined_name = clean_name
+                            st.session_state.last_processed_tick = 0
+                            st.session_state.last_student_feedback = None
                             st.query_params["room"] = user_code
                             st.query_params["student"] = clean_name
                             st.query_params["nav"] = "student_join"
@@ -359,48 +498,21 @@ elif st.session_state.page == "student_join":
             with st.container(border=True):
                 st.success(f"Verbunden mit Raum **{r_code}** als **{s_name}**")
                 st.markdown("#### 🖥️ Automatische Bildschirm-Überprüfung (alle 10 Sek.)")
-                st.caption("Hinweis: Auf dem iPad blockiert iPadOS in normalen Browsern den System-Screen-Capture. Wähle hier zum Testen ein Bildschirmbild aus – nach Bestätigung läuft die Prüfung alle 10 Sekunden automatisch.")
+                st.caption("Teile deinen Bildschirm oder ein Fenster – alle 10 Sekunden wird automatisch ein Frame ausgewertet und nur bei Statusänderung protokolliert.")
 
-                uploaded_file = st.file_uploader("Bildschirmbild für den 10-Sek.-Check auswählen", type=["png", "jpg", "jpeg"], key="screen_test_uploader")
+                payload = screen_share_10s_component()
 
-                if not st.session_state.screen_sharing_active:
-                    if not st.session_state.confirm_share_screen:
-                        if st.button("🖥️ Bildschirm freigeben", key="share_screen_btn"):
-                            if uploaded_file is None:
-                                st.warning("Bitte wähle zuerst ein Bildschirmbild für den Test aus.")
-                            else:
-                                st.session_state.confirm_share_screen = True
-                                st.rerun()
-                    else:
-                        st.warning("⚠️ **Möchtest du deinen Bildschirm jetzt wirklich teilen?** (Alle 10 Sekunden automatische Prüfung)")
-                        sc_ja, sc_nein, _ = st.columns([1, 1, 2])
-                        with sc_ja:
-                            if st.button("Ja, teilen", key="yes_share_screen"):
-                                st.session_state.confirm_share_screen = False
-                                st.session_state.screen_sharing_active = True
-                                st.session_state.last_auto_check_time = 0.0
-                                st.rerun()
-                        with sc_nein:
-                            if st.button("Nein", key="no_share_screen"):
-                                st.session_state.confirm_share_screen = False
-                                st.rerun()
-                else:
-                    st.info("🟢 **Automatische Prüfung aktiv (alle 10 Sekunden).** Du kannst im geteilten Bildschirm/Fenster weiterarbeiten.")
-                    if st.button("⏹️ Bildschirmfreigabe stoppen", key="stop_share_screen"):
-                        st.session_state.screen_sharing_active = False
-                        st.rerun()
+                if isinstance(payload, dict) and "tick" in payload and "image" in payload:
+                    tick = payload["tick"]
+                    if tick > st.session_state.last_processed_tick and isinstance(payload["image"], str) and "," in payload["image"]:
+                        st.session_state.last_processed_tick = tick
+                        b64_data = payload["image"].split(",", 1)[1]
+                        img_bytes = base64.b64decode(b64_data)
+                        image = Image.open(io.BytesIO(img_bytes)).convert("RGB")
 
-                if uploaded_file is not None:
-                    image = Image.open(uploaded_file).convert("RGB")
-                    st.image(image, caption="Aktives Testbild (wird NICHT an den Lehrer gesendet)", use_column_width=True)
-
-                    now_ts = time.time()
-                    should_run = st.session_state.screen_sharing_active and (now_ts - st.session_state.last_auto_check_time >= 10.0)
-
-                    if should_run:
-                        st.session_state.last_auto_check_time = now_ts
                         color_code, status_label, confidence = classify_student_screen(image)
                         now_str = datetime.now().strftime("%H:%M:%S")
+                        changed = False
 
                         if r_code in shared_rooms and s_name in shared_rooms[r_code]:
                             student_entry = shared_rooms[r_code][s_name]
@@ -409,21 +521,21 @@ elif st.session_state.page == "student_join":
                             student_entry["status_text"] = status_label
                             student_entry["last_update"] = f"Um {now_str}"
 
-                            # Nur bei Statusänderung in die Historie eintragen (keine doppelten Einträge)
                             if color_code != prev_status:
+                                changed = True
                                 student_entry["history"].insert(
                                     0, (now_str, color_code, status_label, f"Status geändert ({int(confidence * 100)}%)")
                                 )
 
                         dot_map = {"green": "🟢", "red": "🔴", "orange": "🟠", "yellow": "🟡"}
                         dot = dot_map.get(color_code, "🟡")
-                        st.success(f"Letzter 10-Sek.-Check ({now_str}): {dot} **{status_label}** ({int(confidence * 100)}%)")
+                        change_note = " (neue Änderung protokolliert)" if changed else " (unverändert)"
+                        st.session_state.last_student_feedback = (
+                            f"Letztes Update ({now_str}): {dot} **{status_label}** ({int(confidence * 100)}%){change_note}"
+                        )
 
-                    if st.session_state.screen_sharing_active:
-                        remaining = max(0, int(10 - (time.time() - st.session_state.last_auto_check_time)))
-                        st.caption(f"Nächster automatischer Check in ca. {remaining} Sek...")
-                        time.sleep(1)
-                        st.rerun()
+                if st.session_state.last_student_feedback:
+                    st.info(st.session_state.last_student_feedback)
 
         st.markdown("<br>", unsafe_allow_html=True)
         st.info("🔒 **Deine Privatsphäre ist geschützt.** Es werden keine Bilder an den Lehrer übertragen – nur der Status-Punkt.")
