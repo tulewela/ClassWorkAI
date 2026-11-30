@@ -283,7 +283,7 @@ def screen_share_10s_component():
       stopBtn.addEventListener("click", stopSharing);
     </script>
     """
-    return components.html(html_code, height=130, key="screen_share_10s_comp")
+    return components.html(html_code, height=130)
 
 # Session State Initialisierung
 if "page" not in st.session_state:
