@@ -169,16 +169,16 @@ if "confirm_kick_dash" not in st.session_state:
 if "selected_student" not in st.session_state:
     st.session_state.selected_student = "Anna S."
 
-# Query Parameters ganz am Anfang abfangen und strikt nach Schüler vs. Lehrer trennen
+# Query Parameters abfangen: Schüler-Sitzung hat beim Reload Vorrang und bleibt in der Schüleransicht
 query_params = st.query_params
 
 if "student" in query_params and "room" in query_params:
-    # Schüler-Reload erzwingt IMMER die Schüler-Ansicht und verhindert Lehrer-Raumgenerierung
     s_name = query_params["student"]
     r_code = query_params["room"]
     st.session_state.page = "student_join"
     st.session_state.student_joined_room = r_code
     st.session_state.student_joined_name = s_name
+    st.query_params["nav"] = "student_join"
     if r_code not in shared_rooms:
         shared_rooms[r_code] = {}
     if s_name not in shared_rooms[r_code]:
@@ -478,7 +478,7 @@ elif st.session_state.page == "teacher_dashboard":
                                     st.session_state.selected_student = name
                                     navigate_to("student_detail")
 
-        # NEU: Direkte Schüler-Verwaltung & Rausschmeiß-Bereich im Dashboard
+        # Direkte Schüler-Verwaltung & Rausschmeiß-Bereich im Dashboard
         st.markdown("<br>", unsafe_allow_html=True)
         with st.container(border=True):
             st.markdown("#### 🛠️ Schüler-Verwaltung (Raum verlassen erzwingen)")
@@ -593,4 +593,4 @@ elif st.session_state.page == "teacher_settings":
         navigate_to("home")
         
     st.markdown("<br><hr>", unsafe_allow_html=True)
-    st.markdown("<p style='text-align: center; color: #A0AEC0; font-size: 12px;'>ClassWork AI v1.0 | DSGVO Audit Status: Erfolgreich</p>", unsafe_allow_html=True)
+    st.markdown("<p style='text-align: center; color: #A0AEC0; font-size: 12px;'>ClassWork AI v1.0
