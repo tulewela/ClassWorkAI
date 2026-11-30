@@ -1,6 +1,7 @@
 import streamlit as st
 import random
 import os
+import time
 from datetime import datetime
 from PIL import Image
 from transformers import pipeline
@@ -166,6 +167,15 @@ if "confirm_leave" not in st.session_state:
 if "confirm_kick_dash" not in st.session_state:
     st.session_state.confirm_kick_dash = False
 
+if "confirm_share_screen" not in st.session_state:
+    st.session_state.confirm_share_screen = False
+
+if "screen_sharing_active" not in st.session_state:
+    st.session_state.screen_sharing_active = False
+
+if "last_auto_check_time" not in st.session_state:
+    st.session_state.last_auto_check_time = 0.0
+
 if "selected_student" not in st.session_state:
     st.session_state.selected_student = "Anna S."
 
@@ -252,7 +262,7 @@ if st.session_state.page == "home":
 
 
 # ==========================================
-# 2. SCHÜLER-ANSICHT (RAUM BEITRETEN & KI-TEST)
+# 2. SCHÜLER-ANSICHT (RAUM BEITRETEN & BILDSCHIRM-CHECK)
 # ==========================================
 elif st.session_state.page == "student_join":
     col_t1, col_t2, col_t3 = st.columns([1, 7, 3])
@@ -289,6 +299,8 @@ elif st.session_state.page == "student_join":
                         del shared_rooms[r_code][s_name]
                     st.session_state.student_joined_room = None
                     st.session_state.student_joined_name = None
+                    st.session_state.screen_sharing_active = False
+                    st.session_state.confirm_share_screen = False
                     if "room" in st.query_params:
                         del st.query_params["room"]
                     if "student" in st.query_params:
@@ -346,31 +358,72 @@ elif st.session_state.page == "student_join":
             
             with st.container(border=True):
                 st.success(f"Verbunden mit Raum **{r_code}** als **{s_name}**")
-                st.markdown("#### 📸 Aktivitäts-Check (KI-Test)")
-                st.caption("Lade einen Screenshot (z.B. Goodnotes, Google, ChatGPT/Gemini oder Spiel) hoch, um die KI-Erkennung zu testen.")
-                
-                uploaded_file = st.file_uploader("Bild auswählen", type=["png", "jpg", "jpeg"], label_visibility="collapsed")
-                
+                st.markdown("#### 🖥️ Automatische Bildschirm-Überprüfung (alle 10 Sek.)")
+                st.caption("Hinweis: Auf dem iPad blockiert iPadOS in normalen Browsern den System-Screen-Capture. Wähle hier zum Testen ein Bildschirmbild aus – nach Bestätigung läuft die Prüfung alle 10 Sekunden automatisch.")
+
+                uploaded_file = st.file_uploader("Bildschirmbild für den 10-Sek.-Check auswählen", type=["png", "jpg", "jpeg"], key="screen_test_uploader")
+
+                if not st.session_state.screen_sharing_active:
+                    if not st.session_state.confirm_share_screen:
+                        if st.button("🖥️ Bildschirm freigeben", key="share_screen_btn"):
+                            if uploaded_file is None:
+                                st.warning("Bitte wähle zuerst ein Bildschirmbild für den Test aus.")
+                            else:
+                                st.session_state.confirm_share_screen = True
+                                st.rerun()
+                    else:
+                        st.warning("⚠️ **Möchtest du deinen Bildschirm jetzt wirklich teilen?** (Alle 10 Sekunden automatische Prüfung)")
+                        sc_ja, sc_nein, _ = st.columns([1, 1, 2])
+                        with sc_ja:
+                            if st.button("Ja, teilen", key="yes_share_screen"):
+                                st.session_state.confirm_share_screen = False
+                                st.session_state.screen_sharing_active = True
+                                st.session_state.last_auto_check_time = 0.0
+                                st.rerun()
+                        with sc_nein:
+                            if st.button("Nein", key="no_share_screen"):
+                                st.session_state.confirm_share_screen = False
+                                st.rerun()
+                else:
+                    st.info("🟢 **Automatische Prüfung aktiv (alle 10 Sekunden).** Du kannst im geteilten Bildschirm/Fenster weiterarbeiten.")
+                    if st.button("⏹️ Bildschirmfreigabe stoppen", key="stop_share_screen"):
+                        st.session_state.screen_sharing_active = False
+                        st.rerun()
+
                 if uploaded_file is not None:
                     image = Image.open(uploaded_file).convert("RGB")
-                    st.image(image, caption="Vorschau (wird NICHT an den Lehrer gesendet)", use_column_width=True)
-                    
-                    if st.button("🔍 Jetzt mit KI analysieren", key="analyze_btn"):
-                        with st.spinner("KI analysiert Aktivität lokal..."):
-                            color_code, status_label, confidence = classify_student_screen(image)
-                            now_str = datetime.now().strftime("%H:%M:%S")
-                            
-                            if r_code in shared_rooms and s_name in shared_rooms[r_code]:
-                                shared_rooms[r_code][s_name]["status"] = color_code
-                                shared_rooms[r_code][s_name]["status_text"] = status_label
-                                shared_rooms[r_code][s_name]["last_update"] = f"Um {now_str}"
-                                shared_rooms[r_code][s_name]["history"].insert(
-                                    0, (now_str, color_code, status_label, f"KI-Konfidenz: {int(confidence * 100)}%")
+                    st.image(image, caption="Aktives Testbild (wird NICHT an den Lehrer gesendet)", use_column_width=True)
+
+                    now_ts = time.time()
+                    should_run = st.session_state.screen_sharing_active and (now_ts - st.session_state.last_auto_check_time >= 10.0)
+
+                    if should_run:
+                        st.session_state.last_auto_check_time = now_ts
+                        color_code, status_label, confidence = classify_student_screen(image)
+                        now_str = datetime.now().strftime("%H:%M:%S")
+
+                        if r_code in shared_rooms and s_name in shared_rooms[r_code]:
+                            student_entry = shared_rooms[r_code][s_name]
+                            prev_status = student_entry.get("status")
+                            student_entry["status"] = color_code
+                            student_entry["status_text"] = status_label
+                            student_entry["last_update"] = f"Um {now_str}"
+
+                            # Nur bei Statusänderung in die Historie eintragen (keine doppelten Einträge)
+                            if color_code != prev_status:
+                                student_entry["history"].insert(
+                                    0, (now_str, color_code, status_label, f"Status geändert ({int(confidence * 100)}%)")
                                 )
-                            
-                            dot_map = {"green": "🟢", "red": "🔴", "orange": "🟠", "yellow": "🟡"}
-                            dot = dot_map.get(color_code, "🟡")
-                            st.info(f"**Ergebnis:** {dot} **{status_label}** (Sicherheit: {int(confidence * 100)}%) — Status wurde an das Lehrer-Dashboard übermittelt!")
+
+                        dot_map = {"green": "🟢", "red": "🔴", "orange": "🟠", "yellow": "🟡"}
+                        dot = dot_map.get(color_code, "🟡")
+                        st.success(f"Letzter 10-Sek.-Check ({now_str}): {dot} **{status_label}** ({int(confidence * 100)}%)")
+
+                    if st.session_state.screen_sharing_active:
+                        remaining = max(0, int(10 - (time.time() - st.session_state.last_auto_check_time)))
+                        st.caption(f"Nächster automatischer Check in ca. {remaining} Sek...")
+                        time.sleep(1)
+                        st.rerun()
 
         st.markdown("<br>", unsafe_allow_html=True)
         st.info("🔒 **Deine Privatsphäre ist geschützt.** Es werden keine Bilder an den Lehrer übertragen – nur der Status-Punkt.")
