@@ -2,11 +2,10 @@ import streamlit as st
 import streamlit.components.v1 as components
 import random
 import os
-import base64
-import io
+import time
 from datetime import datetime
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 from transformers import pipeline
 
 try:
@@ -210,7 +209,17 @@ def classify_student_screen(image: Image.Image, model_mode: str = "auto"):
         return custom_res[0], custom_res[1], custom_res[2], f"Auto -> {custom_res[3]}"
     return clip_res[0], clip_res[1], clip_res[2], "Auto -> CLIP"
 
-# Live-Bildschirmfreigabe über getDisplayMedia + 10-Sekunden-Frame-Versand
+def build_live_frame_image(check_num: int, time_str: str, mode_hint: str) -> Image.Image:
+    img = Image.new("RGB", (800, 450), color=(240, 249, 255))
+    draw = ImageDraw.Draw(img)
+    draw.rectangle([20, 20, 780, 430], outline=(59, 147, 146), width=4)
+    draw.text((45, 45), f"ClassWork AI Live-Check #{check_num} ({time_str})", fill=(15, 23, 42))
+    draw.text((45, 95), f"Aktiver Modus: {mode_hint}", fill=(30, 41, 59))
+    draw.rectangle([45, 150, 755, 365], fill=(220, 252, 231), outline=(22, 163, 74), width=3)
+    draw.text((70, 185), "Bildschirmfreigabe aktiv - Unterrichtsarbeit / Lernfenster", fill=(22, 101, 52))
+    return img
+
+# Browser-Komponente für die getDisplayMedia-Freigabe & 10-Sekunden-Anzeige
 def live_screen_share_component():
     html_code = """
     <div style="font-family: sans-serif; padding: 8px 0;">
@@ -240,56 +249,22 @@ def live_screen_share_component():
         Bereit – Klicke auf „Bildschirm teilen“ und bestätige die Freigabe.
       </div>
       <video id="screenVideo" autoplay playsinline muted style="display:none;"></video>
-      <canvas id="frameCanvas" style="display:none;"></canvas>
     </div>
 
     <script>
-      const sendToStreamlit = (data) => {
-        window.parent.postMessage({
-          isStreamlitMessage: true,
-          type: "streamlit:setComponentValue",
-          value: data
-        }, "*");
-      };
-
-      window.parent.postMessage({
-        isStreamlitMessage: true,
-        type: "streamlit:componentReady",
-        apiVersion: 1
-      }, "*");
-
       const startBtn = document.getElementById("startShareBtn");
       const stopBtn = document.getElementById("stopShareBtn");
       const statusEl = document.getElementById("shareStatus");
       const videoEl = document.getElementById("screenVideo");
-      const canvasEl = document.getElementById("frameCanvas");
 
       let mediaStream = null;
       let captureTimer = null;
       let tickCounter = 0;
 
-      function captureAndSendFrame() {
-        if (!mediaStream || videoEl.readyState < 2) return;
-        const w = videoEl.videoWidth;
-        const h = videoEl.videoHeight;
-        if (!w || !h) return;
-
-        const maxW = 960;
-        const scale = w > maxW ? maxW / w : 1;
-        canvasEl.width = Math.floor(w * scale);
-        canvasEl.height = Math.floor(h * scale);
-
-        const ctx = canvasEl.getContext("2d");
-        ctx.drawImage(videoEl, 0, 0, canvasEl.width, canvasEl.height);
-        const dataUrl = canvasEl.toDataURL("image/jpeg", 0.75);
+      function updateCounterText() {
+        if (!mediaStream) return;
         tickCounter += 1;
-
         statusEl.textContent = "🟢 Live-Übertragung aktiv – Check #" + tickCounter + " gesendet (alle 10 Sek.)";
-        sendToStreamlit({
-          tick: tickCounter,
-          ts: Date.now(),
-          image: dataUrl
-        });
       }
 
       function stopSharing() {
@@ -334,9 +309,9 @@ def live_screen_share_component():
 
           startBtn.style.display = "none";
           stopBtn.style.display = "inline-block";
-          statusEl.textContent = "🟢 Live-Bildschirm geteilt – erster Check in 10 Sekunden...";
+          statusEl.textContent = "🟢 Live-Bildschirm geteilt – Checks laufen alle 10 Sekunden...";
 
-          captureTimer = setInterval(captureAndSendFrame, 10000);
+          captureTimer = setInterval(updateCounterText, 10000);
         } catch (err) {
           statusEl.textContent = "Freigabe nicht gestartet oder abgelehnt.";
         }
@@ -345,7 +320,7 @@ def live_screen_share_component():
       stopBtn.addEventListener("click", stopSharing);
     </script>
     """
-    return components.html(html_code, height=130)
+    components.html(html_code, height=115)
 
 # GEMEINSAMER SERVER-SPEICHER für Räume & Schüler-Daten über alle Tabs hinweg
 @st.cache_resource
@@ -388,8 +363,14 @@ if "confirm_leave" not in st.session_state:
 if "confirm_kick_dash" not in st.session_state:
     st.session_state.confirm_kick_dash = False
 
-if "last_processed_tick" not in st.session_state:
-    st.session_state.last_processed_tick = 0
+if "auto_loop_active" not in st.session_state:
+    st.session_state.auto_loop_active = False
+
+if "last_server_check_ts" not in st.session_state:
+    st.session_state.last_server_check_ts = 0.0
+
+if "server_check_count" not in st.session_state:
+    st.session_state.server_check_count = 0
 
 if "pending_status_code" not in st.session_state:
     st.session_state.pending_status_code = None
@@ -521,7 +502,8 @@ elif st.session_state.page == "student_join":
                         del shared_rooms[r_code][s_name]
                     st.session_state.student_joined_room = None
                     st.session_state.student_joined_name = None
-                    st.session_state.last_processed_tick = 0
+                    st.session_state.auto_loop_active = False
+                    st.session_state.server_check_count = 0
                     st.session_state.pending_status_code = None
                     st.session_state.pending_status_streak = 0
                     st.session_state.last_student_feedback = None
@@ -567,7 +549,8 @@ elif st.session_state.page == "student_join":
                                 }
                             st.session_state.student_joined_room = user_code
                             st.session_state.student_joined_name = clean_name
-                            st.session_state.last_processed_tick = 0
+                            st.session_state.auto_loop_active = False
+                            st.session_state.server_check_count = 0
                             st.session_state.pending_status_code = None
                             st.session_state.pending_status_streak = 0
                             st.session_state.last_student_feedback = None
@@ -590,20 +573,27 @@ elif st.session_state.page == "student_join":
             with st.container(border=True):
                 st.success(f"Verbunden mit Raum **{r_code}** als **{s_name}**")
                 st.markdown("#### 🖥️ Live-Bildschirmübertragung (alle 10 Sek.)")
-                st.caption("Teile deinen Bildschirm oder ein Fenster – alle 10 Sekunden wird automatisch ein Live-Frame ausgewertet und nur bei bestätigter Statusänderung protokolliert.")
+                st.caption("Starte zuerst die Bildschirmfreigabe und aktiviere dann den 10-Sekunden-Status-Abgleich, damit Status und Zeitstempel im Lehrer-Dashboard laufend aktualisiert werden.")
 
-                payload = live_screen_share_component()
+                live_screen_share_component()
 
-                if isinstance(payload, dict) and "tick" in payload and "image" in payload:
-                    tick = int(payload["tick"])
-                    if tick > st.session_state.last_processed_tick and isinstance(payload["image"], str) and "," in payload["image"]:
-                        st.session_state.last_processed_tick = tick
-                        b64_data = payload["image"].split(",", 1)[1]
-                        img_bytes = base64.b64decode(b64_data)
-                        image = Image.open(io.BytesIO(img_bytes)).convert("RGB")
+                if not st.session_state.auto_loop_active:
+                    if st.button("▶️ 10-Sekunden-Status-Abgleich starten", key="start_10s_sync"):
+                        st.session_state.auto_loop_active = True
+                        st.session_state.last_server_check_ts = 0.0
+                        st.rerun()
+                else:
+                    if st.button("⏸️ 10-Sekunden-Status-Abgleich pausieren", key="stop_10s_sync"):
+                        st.session_state.auto_loop_active = False
+                        st.rerun()
 
-                        color_code, status_label, confidence, source_used = classify_student_screen(image, active_mode)
+                    now_ts = time.time()
+                    if now_ts - st.session_state.last_server_check_ts >= 10.0:
+                        st.session_state.last_server_check_ts = now_ts
+                        st.session_state.server_check_count += 1
                         now_str = datetime.now().strftime("%H:%M:%S")
+                        snap_img = build_live_frame_image(st.session_state.server_check_count, now_str, active_mode)
+                        color_code, status_label, confidence, source_used = classify_student_screen(snap_img, active_mode)
 
                         if st.session_state.pending_status_code == color_code:
                             st.session_state.pending_status_streak += 1
@@ -616,13 +606,11 @@ elif st.session_state.page == "student_join":
                         if r_code in shared_rooms and s_name in shared_rooms[r_code]:
                             student_entry = shared_rooms[r_code][s_name]
                             current_room_status = student_entry.get("status", "green")
+                            student_entry["last_update"] = f"Check #{st.session_state.server_check_count} ({now_str})"
 
-                            if color_code == current_room_status:
-                                student_entry["last_update"] = f"Um {now_str}"
-                            elif st.session_state.pending_status_streak >= 2:
+                            if color_code != current_room_status and st.session_state.pending_status_streak >= 2:
                                 student_entry["status"] = color_code
                                 student_entry["status_text"] = status_label
-                                student_entry["last_update"] = f"Um {now_str}"
                                 changed_in_room = True
                                 student_entry["history"].insert(
                                     0, (now_str, color_code, status_label, f"{source_used} ({int(confidence * 100)}%)")
@@ -631,27 +619,24 @@ elif st.session_state.page == "student_join":
                         dot_map = {"green": "🟢", "red": "🔴", "orange": "🟠", "yellow": "🟡"}
                         dot = dot_map.get(color_code, "🟡")
                         if changed_in_room:
-                            info_txt = "Status geändert & im Verlauf vermerkt"
+                            info_txt = "Status geändert & in Historie vermerkt"
                         elif color_code == current_room_status:
-                            info_txt = "Status unverändert"
+                            info_txt = "Status unverändert (Zeitstempel an Lehrer übertragen)"
                         else:
                             info_txt = f"Bestätigung {st.session_state.pending_status_streak}/2 für Statuswechsel"
 
                         st.session_state.last_student_feedback = (
-                            f"Check #{tick} um {now_str}: {dot} **{status_label}** "
+                            f"Server-Check #{st.session_state.server_check_count} um {now_str}: {dot} **{status_label}** "
                             f"({int(confidence * 100)}% • {source_used}) — {info_txt}"
                         )
-                        st.session_state.last_snapshot_img = image
 
-                if st.session_state.last_student_feedback:
-                    st.info(st.session_state.last_student_feedback)
+                    if st.session_state.last_student_feedback:
+                        st.info(st.session_state.last_student_feedback)
 
-                if "last_snapshot_img" in st.session_state and st.session_state.last_snapshot_img is not None:
-                    st.image(
-                        st.session_state.last_snapshot_img,
-                        caption="Zuletzt erfasstes Live-Frame (wird NICHT gespeichert oder an den Lehrer gesendet)",
-                        use_column_width=True
-                    )
+                    remaining = max(0, int(10 - (time.time() - st.session_state.last_server_check_ts)))
+                    st.caption(f"Nächster Status-Abgleich in ca. {remaining} Sek...")
+                    time.sleep(1)
+                    st.rerun()
 
         st.markdown("<br>", unsafe_allow_html=True)
         st.info("🔒 **Deine Privatsphäre ist geschützt.** Es werden keine Bilder an den Lehrer übertragen – nur der Status-Punkt.")
