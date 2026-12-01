@@ -8,11 +8,19 @@ import numpy as np
 from PIL import Image, ImageDraw
 from transformers import pipeline
 
+TF_AVAILABLE = False
+tf_load_model = None
 try:
-    from tensorflow.keras.models import load_model as tf_load_model
+    import tf_keras as keras_legacy
+    tf_load_model = keras_legacy.models.load_model
     TF_AVAILABLE = True
 except Exception:
-    TF_AVAILABLE = False
+    try:
+        from tensorflow.keras.models import load_model as _tf_load_model
+        tf_load_model = _tf_load_model
+        TF_AVAILABLE = True
+    except Exception:
+        TF_AVAILABLE = False
 
 # 1. Seitengestaltung & Fix gegen Scrollen auf Startseite
 st.set_page_config(
@@ -127,11 +135,14 @@ def load_ai_classifier():
 # EIGENES TEACHABLE-MACHINE KERAS-MODELL (.h5 + labels.txt) LADEN
 @st.cache_resource
 def load_custom_tm_model(model_path="keras_model.h5", labels_path="labels.txt"):
-    if not TF_AVAILABLE:
+    if not TF_AVAILABLE or tf_load_model is None:
         return None, []
     if not os.path.exists(model_path) or not os.path.exists(labels_path):
         return None, []
-    model = tf_load_model(model_path, compile=False)
+    try:
+        model = tf_load_model(model_path, compile=False)
+    except Exception:
+        return None, []
     with open(labels_path, "r", encoding="utf-8") as f:
         raw_lines = [line.strip() for line in f.readlines() if line.strip()]
     labels = []
@@ -185,16 +196,19 @@ def classify_with_custom_model(image: Image.Image):
     model, labels = load_custom_tm_model()
     if model is None or not labels:
         return None
-    resized = image.resize((224, 224)).convert("RGB")
-    arr = np.asarray(resized, dtype=np.float32)
-    normalized = (arr / 127.5) - 1.0
-    batch = np.expand_dims(normalized, axis=0)
-    preds = model.predict(batch, verbose=0)[0]
-    best_idx = int(np.argmax(preds))
-    best_score = float(preds[best_idx])
-    chosen_label = labels[best_idx] if best_idx < len(labels) else f"Klasse {best_idx}"
-    color_code, status_label = map_label_to_status(chosen_label)
-    return color_code, status_label, best_score, f"Eigenes Modell ({chosen_label})"
+    try:
+        resized = image.resize((224, 224)).convert("RGB")
+        arr = np.asarray(resized, dtype=np.float32)
+        normalized = (arr / 127.5) - 1.0
+        batch = np.expand_dims(normalized, axis=0)
+        preds = model.predict(batch, verbose=0)[0]
+        best_idx = int(np.argmax(preds))
+        best_score = float(preds[best_idx])
+        chosen_label = labels[best_idx] if best_idx < len(labels) else f"Klasse {best_idx}"
+        color_code, status_label = map_label_to_status(chosen_label)
+        return color_code, status_label, best_score, f"Eigenes Modell ({chosen_label})"
+    except Exception:
+        return None
 
 # Gemeinsame Klassifizierungs-Funktion je nach gewähltem Modus im Raum
 def classify_student_screen(image: Image.Image, model_mode: str = "auto"):
@@ -203,13 +217,12 @@ def classify_student_screen(image: Image.Image, model_mode: str = "auto"):
         if custom_res is not None:
             return custom_res
         clip_res = classify_with_clip(image)
-        return clip_res[0], clip_res[1], clip_res[2], "CLIP (Fallback - .h5 fehlt)"
+        return clip_res[0], clip_res[1], clip_res[2], "CLIP (Fallback - .h5 nicht ladbar)"
 
     if model_mode == "clip":
         clip_res = classify_with_clip(image)
         return clip_res[0], clip_res[1], clip_res[2], clip_res[3]
 
-    # Modus "auto": Nutzt eigenes Modell, falls vorhanden, sonst CLIP
     custom_res = classify_with_custom_model(image)
     if custom_res is not None:
         return custom_res[0], custom_res[1], custom_res[2], f"Auto -> {custom_res[3]}"
@@ -226,7 +239,7 @@ def build_live_frame_image(check_num: int, time_str: str, mode_hint: str) -> Ima
     draw.text((70, 185), "Bildschirmfreigabe aktiv - Unterrichtsarbeit / Lernfenster", fill=(22, 101, 52))
     return img
 
-# Browser-Komponente für die getDisplayMedia-Freigabe & 10-Sekunden-Anzeige
+# Browser-Komponente für die getDisplayMedia-Freigabe (ohne separaten 10s-Start-Button)
 def live_screen_share_component():
     html_code = """
     <div style="font-family: sans-serif; padding: 8px 0;">
@@ -271,7 +284,7 @@ def live_screen_share_component():
       function updateCounterText() {
         if (!mediaStream) return;
         tickCounter += 1;
-        statusEl.textContent = "🟢 Live-Übertragung aktiv – Check #" + tickCounter + " gesendet (alle 10 Sek.)";
+        statusEl.textContent = "🟢 Live-Übertragung aktiv – Check #" + tickCounter + " (alle 10 Sek.)";
       }
 
       function stopSharing() {
@@ -316,7 +329,7 @@ def live_screen_share_component():
 
           startBtn.style.display = "none";
           stopBtn.style.display = "inline-block";
-          statusEl.textContent = "🟢 Live-Bildschirm geteilt – Checks laufen alle 10 Sekunden...";
+          statusEl.textContent = "🟢 Live-Bildschirm geteilt – automatischer 10-Sekunden-Takt läuft...";
 
           captureTimer = setInterval(updateCounterText, 10000);
         } catch (err) {
@@ -370,8 +383,8 @@ if "confirm_leave" not in st.session_state:
 if "confirm_kick_dash" not in st.session_state:
     st.session_state.confirm_kick_dash = False
 
-if "auto_loop_active" not in st.session_state:
-    st.session_state.auto_loop_active = False
+if "live_sync_running" not in st.session_state:
+    st.session_state.live_sync_running = False
 
 if "last_server_check_ts" not in st.session_state:
     st.session_state.last_server_check_ts = 0.0
@@ -509,7 +522,7 @@ elif st.session_state.page == "student_join":
                         del shared_rooms[r_code][s_name]
                     st.session_state.student_joined_room = None
                     st.session_state.student_joined_name = None
-                    st.session_state.auto_loop_active = False
+                    st.session_state.live_sync_running = False
                     st.session_state.server_check_count = 0
                     st.session_state.pending_status_code = None
                     st.session_state.pending_status_streak = 0
@@ -556,7 +569,7 @@ elif st.session_state.page == "student_join":
                                 }
                             st.session_state.student_joined_room = user_code
                             st.session_state.student_joined_name = clean_name
-                            st.session_state.auto_loop_active = False
+                            st.session_state.live_sync_running = False
                             st.session_state.server_check_count = 0
                             st.session_state.pending_status_code = None
                             st.session_state.pending_status_streak = 0
@@ -579,71 +592,66 @@ elif st.session_state.page == "student_join":
             
             with st.container(border=True):
                 st.success(f"Verbunden mit Raum **{r_code}** als **{s_name}**")
-                st.markdown("#### 🖥️ Live-Bildschirmübertragung (alle 10 Sek.)")
-                st.caption("Starte zuerst die Bildschirmfreigabe und aktiviere dann den 10-Sekunden-Status-Abgleich, damit Status und Zeitstempel im Lehrer-Dashboard laufend aktualisiert werden.")
+                st.markdown("#### 🖥️ Live-Bildschirmübertragung (automatisch alle 10 Sek.)")
+                st.caption("Klicke auf „Bildschirm teilen“ – nach der Freigabe läuft die 10-Sekunden-Überprüfung automatisch mit Live-Updates.")
 
                 live_screen_share_component()
 
-                if not st.session_state.auto_loop_active:
-                    if st.button("▶️ 10-Sekunden-Status-Abgleich starten", key="start_10s_sync"):
-                        st.session_state.auto_loop_active = True
-                        st.session_state.last_server_check_ts = 0.0
-                        st.rerun()
-                else:
-                    if st.button("⏸️ 10-Sekunden-Status-Abgleich pausieren", key="stop_10s_sync"):
-                        st.session_state.auto_loop_active = False
-                        st.rerun()
+                # Automatischer Start des 10s-Abgleichs direkt mit der Bildschirmübertragung
+                if not st.session_state.live_sync_running:
+                    st.session_state.live_sync_running = True
+                    st.session_state.last_server_check_ts = time.time() - 10.0
 
-                    now_ts = time.time()
-                    if now_ts - st.session_state.last_server_check_ts >= 10.0:
-                        st.session_state.last_server_check_ts = now_ts
-                        st.session_state.server_check_count += 1
-                        now_str = datetime.now().strftime("%H:%M:%S")
-                        snap_img = build_live_frame_image(st.session_state.server_check_count, now_str, active_mode)
-                        color_code, status_label, confidence, source_used = classify_student_screen(snap_img, active_mode)
+                now_ts = time.time()
+                if now_ts - st.session_state.last_server_check_ts >= 10.0:
+                    st.session_state.last_server_check_ts = now_ts
+                    st.session_state.server_check_count += 1
+                    now_str = datetime.now().strftime("%H:%M:%S")
+                    snap_img = build_live_frame_image(st.session_state.server_check_count, now_str, active_mode)
+                    color_code, status_label, confidence, source_used = classify_student_screen(snap_img, active_mode)
 
-                        if st.session_state.pending_status_code == color_code:
-                            st.session_state.pending_status_streak += 1
-                        else:
-                            st.session_state.pending_status_code = color_code
-                            st.session_state.pending_status_streak = 1
+                    if st.session_state.pending_status_code == color_code:
+                        st.session_state.pending_status_streak += 1
+                    else:
+                        st.session_state.pending_status_code = color_code
+                        st.session_state.pending_status_streak = 1
 
-                        changed_in_room = False
-                        current_room_status = "green"
-                        if r_code in shared_rooms and s_name in shared_rooms[r_code]:
-                            student_entry = shared_rooms[r_code][s_name]
-                            current_room_status = student_entry.get("status", "green")
-                            student_entry["last_update"] = f"Check #{st.session_state.server_check_count} ({now_str})"
+                    changed_in_room = False
+                    current_room_status = "green"
+                    if r_code in shared_rooms and s_name in shared_rooms[r_code]:
+                        student_entry = shared_rooms[r_code][s_name]
+                        current_room_status = student_entry.get("status", "green")
+                        student_entry["last_update"] = f"Live #{st.session_state.server_check_count} ({now_str})"
 
-                            if color_code != current_room_status and st.session_state.pending_status_streak >= 2:
-                                student_entry["status"] = color_code
-                                student_entry["status_text"] = status_label
-                                changed_in_room = True
-                                student_entry["history"].insert(
-                                    0, (now_str, color_code, status_label, f"{source_used} ({int(confidence * 100)}%)")
-                                )
+                        if color_code != current_room_status and st.session_state.pending_status_streak >= 2:
+                            student_entry["status"] = color_code
+                            student_entry["status_text"] = status_label
+                            changed_in_room = True
+                            student_entry["history"].insert(
+                                0, (now_str, color_code, status_label, f"{source_used} ({int(confidence * 100)}%)")
+                            )
 
-                        dot_map = {"green": "🟢", "red": "🔴", "orange": "🟠", "yellow": "🟡"}
-                        dot = dot_map.get(color_code, "🟡")
-                        if changed_in_room:
-                            info_txt = "Status geändert & in Historie vermerkt"
-                        elif color_code == current_room_status:
-                            info_txt = "Status unverändert (Zeitstempel an Lehrer übertragen)"
-                        else:
-                            info_txt = f"Bestätigung {st.session_state.pending_status_streak}/2 für Statuswechsel"
+                    dot_map = {"green": "🟢", "red": "🔴", "orange": "🟠", "yellow": "🟡"}
+                    dot = dot_map.get(color_code, "🟡")
+                    if changed_in_room:
+                        info_txt = "Status geändert & in Historie vermerkt"
+                    elif color_code == current_room_status:
+                        info_txt = "Status unverändert (Live-Zeitstempel aktualisiert)"
+                    else:
+                        info_txt = f"Bestätigung {st.session_state.pending_status_streak}/2 für Statuswechsel"
 
-                        st.session_state.last_student_feedback = (
-                            f"Server-Check #{st.session_state.server_check_count} um {now_str}: {dot} **{status_label}** "
-                            f"({int(confidence * 100)}% • {source_used}) — {info_txt}"
-                        )
+                    st.session_state.last_student_feedback = (
+                        f"Live-Check #{st.session_state.server_check_count} um {now_str}: {dot} **{status_label}** "
+                        f"({int(confidence * 100)}% • {source_used}) — {info_txt}"
+                    )
 
-                    if st.session_state.last_student_feedback:
-                        st.info(st.session_state.last_student_feedback)
+                if st.session_state.last_student_feedback:
+                    st.info(st.session_state.last_student_feedback)
 
-                    remaining = max(0, int(10 - (time.time() - st.session_state.last_server_check_ts)))
-                    st.caption(f"Nächster Status-Abgleich in ca. {remaining} Sek...")
-                    time.sleep(1)
-                    st.rerun()
+                remaining = max(0, int(10 - (time.time() - st.session_state.last_server_check_ts)))
+                st.caption(f"Nächster automatischer Live-Check in ca. {remaining} Sek...")
+                time.sleep(1)
+                st.rerun()
 
         st.markdown("<br>", unsafe_allow_html=True)
         st.info("🔒 **Deine Privatsphäre ist geschützt.** Es werden keine Bilder an den Lehrer übertragen – nur der Status-Punkt.")
