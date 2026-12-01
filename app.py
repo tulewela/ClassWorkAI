@@ -115,10 +115,14 @@ def render_logo(width=80):
     else:
         st.markdown(f"<h3 style='margin:0;'>Logo fehlt (ClassWorkAILogo.png hochladen)</h3>", unsafe_allow_html=True)
 
-# HUGGING FACE KI-MODELL LADEN (Einmalig gecacht für maximale Geschwindigkeit)
+# HUGGING FACE KI-MODELL LADEN (explizit auf PyTorch "pt" gesetzt)
 @st.cache_resource
 def load_ai_classifier():
-    return pipeline("zero-shot-image-classification", model="openai/clip-vit-base-patch32")
+    return pipeline(
+        "zero-shot-image-classification",
+        model="openai/clip-vit-base-patch32",
+        framework="pt"
+    )
 
 # EIGENES TEACHABLE-MACHINE KERAS-MODELL (.h5 + labels.txt) LADEN
 @st.cache_resource
@@ -194,19 +198,22 @@ def classify_with_custom_model(image: Image.Image):
 
 # Gemeinsame Klassifizierungs-Funktion je nach gewähltem Modus im Raum
 def classify_student_screen(image: Image.Image, model_mode: str = "auto"):
-    clip_res = classify_with_clip(image)
-    custom_res = classify_with_custom_model(image)
-
-    if model_mode == "clip":
-        return clip_res[0], clip_res[1], clip_res[2], clip_res[3]
-
     if model_mode == "custom":
+        custom_res = classify_with_custom_model(image)
         if custom_res is not None:
             return custom_res
+        clip_res = classify_with_clip(image)
         return clip_res[0], clip_res[1], clip_res[2], "CLIP (Fallback - .h5 fehlt)"
 
-    if custom_res is not None and custom_res[2] >= clip_res[2]:
+    if model_mode == "clip":
+        clip_res = classify_with_clip(image)
+        return clip_res[0], clip_res[1], clip_res[2], clip_res[3]
+
+    # Modus "auto": Nutzt eigenes Modell, falls vorhanden, sonst CLIP
+    custom_res = classify_with_custom_model(image)
+    if custom_res is not None:
         return custom_res[0], custom_res[1], custom_res[2], f"Auto -> {custom_res[3]}"
+    clip_res = classify_with_clip(image)
     return clip_res[0], clip_res[1], clip_res[2], "Auto -> CLIP"
 
 def build_live_frame_image(check_num: int, time_str: str, mode_hint: str) -> Image.Image:
