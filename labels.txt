@@ -1,0 +1,3 @@
+0 Unterrichtsrelevant
+1 Ablenkung
+2 Recherche
