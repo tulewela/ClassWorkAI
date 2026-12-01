@@ -1,10 +1,19 @@
 import streamlit as st
+import streamlit.components.v1 as components
 import random
 import os
-import time
+import base64
+import io
 from datetime import datetime
-from PIL import Image, ImageDraw
+import numpy as np
+from PIL import Image
 from transformers import pipeline
+
+try:
+    from tensorflow.keras.models import load_model as tf_load_model
+    TF_AVAILABLE = True
+except Exception:
+    TF_AVAILABLE = False
 
 # 1. Seitengestaltung & Fix gegen Scrollen auf Startseite
 st.set_page_config(
@@ -112,48 +121,231 @@ def render_logo(width=80):
 def load_ai_classifier():
     return pipeline("zero-shot-image-classification", model="openai/clip-vit-base-patch32")
 
-# Detaillierte KI-Klassifizierungs-Logik
-def classify_student_screen(image: Image.Image):
-    classifier = load_ai_classifier()
-    
-    label_relevant = "digital school notes, Goodnotes, Microsoft Word documents, PDF worksheets, school assignments, and learning platforms"
-    label_distraction = "video games, social media, Netflix, YouTube videos, WhatsApp chats, and AI chatbots like ChatGPT, Google Gemini, or Anthropic Claude with chat interfaces and prompt input boxes"
-    label_research = "Google web search engine results page, Wikipedia encyclopedia articles, online dictionaries, or standard educational text websites"
-    label_unsure = "empty desktop wallpaper, blank screen, phone lock screen, or system settings menu"
-    
-    candidate_labels = [label_relevant, label_distraction, label_research, label_unsure]
-    results = classifier(image, candidate_labels=candidate_labels)
-    
-    top_label = results[0]["label"]
-    top_score = results[0]["score"]
-    
-    if top_score < 0.38 or top_label == label_unsure:
-        return "yellow", "Unsicher", top_score
-    elif top_label == label_relevant:
-        return "green", "Unterrichtsrelevant", top_score
-    elif top_label == label_distraction:
-        return "red", "Ablenkung", top_score
-    elif top_label == label_research:
-        return "orange", "Recherche", top_score
-    else:
-        return "yellow", "Unsicher", top_score
+# EIGENES TEACHABLE-MACHINE KERAS-MODELL (.h5 + labels.txt) LADEN
+@st.cache_resource
+def load_custom_tm_model(model_path="keras_model.h5", labels_path="labels.txt"):
+    if not TF_AVAILABLE:
+        return None, []
+    if not os.path.exists(model_path) or not os.path.exists(labels_path):
+        return None, []
+    model = tf_load_model(model_path, compile=False)
+    with open(labels_path, "r", encoding="utf-8") as f:
+        raw_lines = [line.strip() for line in f.readlines() if line.strip()]
+    labels = []
+    for line in raw_lines:
+        parts = line.split(" ", 1)
+        if len(parts) == 2 and parts[0].isdigit():
+            labels.append(parts[1].strip())
+        else:
+            labels.append(line)
+    return model, labels
 
-def build_test_screen_image(mode_label: str, check_num: int, time_str: str) -> Image.Image:
-    img = Image.new("RGB", (800, 450), color=(245, 248, 250))
-    draw = ImageDraw.Draw(img)
-    draw.rectangle([20, 20, 780, 430], outline=(122, 196, 195), width=4)
-    draw.text((45, 45), f"ClassWork AI Screen-Check #{check_num} ({time_str})", fill=(30, 41, 59))
-    draw.text((45, 95), f"Modus: {mode_label}", fill=(15, 23, 42))
-    if "Ablenkung" in mode_label:
-        draw.rectangle([45, 150, 750, 360], fill=(254, 226, 226), outline=(220, 38, 38), width=3)
-        draw.text((70, 180), "YouTube / ChatGPT / Gaming Feed - Video & Chat", fill=(153, 27, 27))
-    elif "Recherche" in mode_label:
-        draw.rectangle([45, 150, 750, 360], fill=(255, 237, 213), outline=(234, 88, 12), width=3)
-        draw.text((70, 180), "Google Search Results & Wikipedia Article", fill=(154, 52, 18))
-    else:
-        draw.rectangle([45, 150, 750, 360], fill=(220, 252, 231), outline=(22, 163, 74), width=3)
-        draw.text((70, 180), "Goodnotes / Word Worksheet - School Assignment", fill=(22, 101, 52))
-    return img
+def map_label_to_status(raw_label: str):
+    low = raw_label.lower()
+    if any(k in low for k in ["ablenkung", "distraction", "game", "spiel", "youtube", "netflix", "chat", "gpt", "gemini", "social"]):
+        return "red", "Ablenkung"
+    if any(k in low for k in ["recherche", "research", "google", "wikipedia", "search", "suche"]):
+        return "orange", "Recherche"
+    if any(k in low for k in ["unsicher", "unsure", "unknown", "leer", "blank"]):
+        return "yellow", "Unsicher"
+    return "green", "Unterrichtsrelevant"
+
+# CLIP-Klassifizierung mit klaren, kompakten Labels
+def classify_with_clip(image: Image.Image):
+    classifier = load_ai_classifier()
+
+    label_relevant = "school notes, document, worksheet, or learning app"
+    label_distraction = "video game, social media, video stream, or AI chat interface"
+    label_research = "search engine results or encyclopedia article"
+    label_unsure = "blank screen, wallpaper, or system menu"
+
+    results = classifier(
+        image,
+        candidate_labels=[label_relevant, label_distraction, label_research, label_unsure]
+    )
+
+    top_label = results[0]["label"]
+    top_score = float(results[0]["score"])
+
+    if top_score < 0.30 or top_label == label_unsure:
+        return "yellow", "Unsicher", top_score, "CLIP"
+    if top_label == label_relevant:
+        return "green", "Unterrichtsrelevant", top_score, "CLIP"
+    if top_label == label_distraction:
+        return "red", "Ablenkung", top_score, "CLIP"
+    if top_label == label_research:
+        return "orange", "Recherche", top_score, "CLIP"
+    return "yellow", "Unsicher", top_score, "CLIP"
+
+# Klassifizierung mit eigenem Teachable-Machine-Modell (.h5)
+def classify_with_custom_model(image: Image.Image):
+    model, labels = load_custom_tm_model()
+    if model is None or not labels:
+        return None
+    resized = image.resize((224, 224)).convert("RGB")
+    arr = np.asarray(resized, dtype=np.float32)
+    normalized = (arr / 127.5) - 1.0
+    batch = np.expand_dims(normalized, axis=0)
+    preds = model.predict(batch, verbose=0)[0]
+    best_idx = int(np.argmax(preds))
+    best_score = float(preds[best_idx])
+    chosen_label = labels[best_idx] if best_idx < len(labels) else f"Klasse {best_idx}"
+    color_code, status_label = map_label_to_status(chosen_label)
+    return color_code, status_label, best_score, f"Eigenes Modell ({chosen_label})"
+
+# Gemeinsame Klassifizierungs-Funktion je nach gewähltem Modus im Raum
+def classify_student_screen(image: Image.Image, model_mode: str = "auto"):
+    clip_res = classify_with_clip(image)
+    custom_res = classify_with_custom_model(image)
+
+    if model_mode == "clip":
+        return clip_res[0], clip_res[1], clip_res[2], clip_res[3]
+
+    if model_mode == "custom":
+        if custom_res is not None:
+            return custom_res
+        return clip_res[0], clip_res[1], clip_res[2], "CLIP (Fallback - .h5 fehlt)"
+
+    if custom_res is not None and custom_res[2] >= clip_res[2]:
+        return custom_res[0], custom_res[1], custom_res[2], f"Auto -> {custom_res[3]}"
+    return clip_res[0], clip_res[1], clip_res[2], "Auto -> CLIP"
+
+# Live-Bildschirmfreigabe über getDisplayMedia + 10-Sekunden-Frame-Versand
+def live_screen_share_component():
+    html_code = """
+    <div style="font-family: sans-serif; padding: 8px 0;">
+      <button id="startShareBtn" style="
+        background-color: #7AC4C3;
+        color: #FFFFFF;
+        border: 2px solid #3B9392;
+        border-radius: 14px;
+        padding: 12px 20px;
+        font-size: 16px;
+        font-weight: 700;
+        cursor: pointer;
+      ">🖥️ Bildschirm teilen</button>
+      <button id="stopShareBtn" style="
+        display: none;
+        background-color: #E53E3E;
+        color: #FFFFFF;
+        border: none;
+        border-radius: 14px;
+        padding: 12px 20px;
+        font-size: 16px;
+        font-weight: 700;
+        cursor: pointer;
+        margin-left: 8px;
+      ">⏹️ Freigabe beenden</button>
+      <div id="shareStatus" style="margin-top: 10px; font-size: 14px; color: #2D3748;">
+        Bereit – Klicke auf „Bildschirm teilen“ und bestätige die Freigabe.
+      </div>
+      <video id="screenVideo" autoplay playsinline muted style="display:none;"></video>
+      <canvas id="frameCanvas" style="display:none;"></canvas>
+    </div>
+
+    <script>
+      const sendToStreamlit = (data) => {
+        window.parent.postMessage({
+          isStreamlitMessage: true,
+          type: "streamlit:setComponentValue",
+          value: data
+        }, "*");
+      };
+
+      window.parent.postMessage({
+        isStreamlitMessage: true,
+        type: "streamlit:componentReady",
+        apiVersion: 1
+      }, "*");
+
+      const startBtn = document.getElementById("startShareBtn");
+      const stopBtn = document.getElementById("stopShareBtn");
+      const statusEl = document.getElementById("shareStatus");
+      const videoEl = document.getElementById("screenVideo");
+      const canvasEl = document.getElementById("frameCanvas");
+
+      let mediaStream = null;
+      let captureTimer = null;
+      let tickCounter = 0;
+
+      function captureAndSendFrame() {
+        if (!mediaStream || videoEl.readyState < 2) return;
+        const w = videoEl.videoWidth;
+        const h = videoEl.videoHeight;
+        if (!w || !h) return;
+
+        const maxW = 960;
+        const scale = w > maxW ? maxW / w : 1;
+        canvasEl.width = Math.floor(w * scale);
+        canvasEl.height = Math.floor(h * scale);
+
+        const ctx = canvasEl.getContext("2d");
+        ctx.drawImage(videoEl, 0, 0, canvasEl.width, canvasEl.height);
+        const dataUrl = canvasEl.toDataURL("image/jpeg", 0.75);
+        tickCounter += 1;
+
+        statusEl.textContent = "🟢 Live-Übertragung aktiv – Check #" + tickCounter + " gesendet (alle 10 Sek.)";
+        sendToStreamlit({
+          tick: tickCounter,
+          ts: Date.now(),
+          image: dataUrl
+        });
+      }
+
+      function stopSharing() {
+        if (captureTimer) {
+          clearInterval(captureTimer);
+          captureTimer = null;
+        }
+        if (mediaStream) {
+          mediaStream.getTracks().forEach(t => t.stop());
+          mediaStream = null;
+        }
+        startBtn.style.display = "inline-block";
+        stopBtn.style.display = "none";
+        statusEl.textContent = "Bildschirmfreigabe beendet.";
+      }
+
+      startBtn.addEventListener("click", async () => {
+        const confirmed = window.confirm("Möchtest du deinen Bildschirm jetzt wirklich teilen? Alle 10 Sekunden wird automatisch geprüft.");
+        if (!confirmed) {
+          statusEl.textContent = "Freigabe abgebrochen.";
+          return;
+        }
+
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+          statusEl.textContent = "⚠️ Dieser Browser unterstützt getDisplayMedia hier nicht (z. B. iPadOS-Browser). Bitte auf einem Desktop-Browser testen.";
+          return;
+        }
+
+        try {
+          mediaStream = await navigator.mediaDevices.getDisplayMedia({
+            video: { frameRate: 5 },
+            audio: false
+          });
+
+          const [track] = mediaStream.getVideoTracks();
+          if (track) {
+            track.addEventListener("ended", stopSharing);
+          }
+
+          videoEl.srcObject = mediaStream;
+          await videoEl.play();
+
+          startBtn.style.display = "none";
+          stopBtn.style.display = "inline-block";
+          statusEl.textContent = "🟢 Live-Bildschirm geteilt – erster Check in 10 Sekunden...";
+
+          captureTimer = setInterval(captureAndSendFrame, 10000);
+        } catch (err) {
+          statusEl.textContent = "Freigabe nicht gestartet oder abgelehnt.";
+        }
+      });
+
+      stopBtn.addEventListener("click", stopSharing);
+    </script>
+    """
+    return components.html(html_code, height=130)
 
 # GEMEINSAMER SERVER-SPEICHER für Räume & Schüler-Daten über alle Tabs hinweg
 @st.cache_resource
@@ -161,6 +353,18 @@ def get_shared_rooms():
     return {}
 
 shared_rooms = get_shared_rooms()
+
+@st.cache_resource
+def get_room_settings():
+    return {}
+
+room_settings = get_room_settings()
+
+def ensure_room_exists(r_code: str):
+    if r_code not in shared_rooms:
+        shared_rooms[r_code] = {}
+    if r_code not in room_settings:
+        room_settings[r_code] = {"model_mode": "auto"}
 
 # Session State Initialisierung
 if "page" not in st.session_state:
@@ -184,17 +388,14 @@ if "confirm_leave" not in st.session_state:
 if "confirm_kick_dash" not in st.session_state:
     st.session_state.confirm_kick_dash = False
 
-if "confirm_share_screen" not in st.session_state:
-    st.session_state.confirm_share_screen = False
+if "last_processed_tick" not in st.session_state:
+    st.session_state.last_processed_tick = 0
 
-if "screen_sharing_active" not in st.session_state:
-    st.session_state.screen_sharing_active = False
+if "pending_status_code" not in st.session_state:
+    st.session_state.pending_status_code = None
 
-if "last_auto_check_ts" not in st.session_state:
-    st.session_state.last_auto_check_ts = 0.0
-
-if "auto_check_count" not in st.session_state:
-    st.session_state.auto_check_count = 0
+if "pending_status_streak" not in st.session_state:
+    st.session_state.pending_status_streak = 0
 
 if "last_student_feedback" not in st.session_state:
     st.session_state.last_student_feedback = None
@@ -212,8 +413,7 @@ if "student" in query_params and "room" in query_params:
     st.session_state.student_joined_room = r_code
     st.session_state.student_joined_name = s_name
     st.query_params["nav"] = "student_join"
-    if r_code not in shared_rooms:
-        shared_rooms[r_code] = {}
+    ensure_room_exists(r_code)
     if s_name not in shared_rooms[r_code]:
         shared_rooms[r_code][s_name] = {
             "status": "green",
@@ -229,15 +429,14 @@ else:
     if "room" in query_params:
         r_code = query_params["room"]
         st.session_state.teacher_room_code = r_code
-        if r_code not in shared_rooms:
-            shared_rooms[r_code] = {}
+        ensure_room_exists(r_code)
 
 if "action" in query_params and query_params["action"] == "host":
     if not st.session_state.teacher_room_code or st.session_state.teacher_room_code not in shared_rooms:
         new_code = str(random.randint(100000, 999999))
         while new_code in shared_rooms:
             new_code = str(random.randint(100000, 999999))
-        shared_rooms[new_code] = {}
+        ensure_room_exists(new_code)
         st.session_state.teacher_room_code = new_code
     
     st.session_state.confirm_close = False
@@ -285,7 +484,7 @@ if st.session_state.page == "home":
 
 
 # ==========================================
-# 2. SCHÜLER-ANSICHT (RAUM BEITRETEN & BILDSCHIRM-TEILEN)
+# 2. SCHÜLER-ANSICHT (RAUM BEITRETEN & LIVE-BILDSCHIRM-TEILEN)
 # ==========================================
 elif st.session_state.page == "student_join":
     col_t1, col_t2, col_t3 = st.columns([1, 7, 3])
@@ -322,9 +521,9 @@ elif st.session_state.page == "student_join":
                         del shared_rooms[r_code][s_name]
                     st.session_state.student_joined_room = None
                     st.session_state.student_joined_name = None
-                    st.session_state.screen_sharing_active = False
-                    st.session_state.confirm_share_screen = False
-                    st.session_state.auto_check_count = 0
+                    st.session_state.last_processed_tick = 0
+                    st.session_state.pending_status_code = None
+                    st.session_state.pending_status_streak = 0
                     st.session_state.last_student_feedback = None
                     if "room" in st.query_params:
                         del st.query_params["room"]
@@ -355,6 +554,7 @@ elif st.session_state.page == "student_join":
                     
                     if user_code in shared_rooms:
                         if clean_name:
+                            ensure_room_exists(user_code)
                             now_str = datetime.now().strftime("%H:%M:%S")
                             if clean_name not in shared_rooms[user_code]:
                                 shared_rooms[user_code][clean_name] = {
@@ -367,9 +567,9 @@ elif st.session_state.page == "student_join":
                                 }
                             st.session_state.student_joined_room = user_code
                             st.session_state.student_joined_name = clean_name
-                            st.session_state.screen_sharing_active = False
-                            st.session_state.confirm_share_screen = False
-                            st.session_state.auto_check_count = 0
+                            st.session_state.last_processed_tick = 0
+                            st.session_state.pending_status_code = None
+                            st.session_state.pending_status_streak = 0
                             st.session_state.last_student_feedback = None
                             st.query_params["room"] = user_code
                             st.query_params["student"] = clean_name
@@ -384,102 +584,92 @@ elif st.session_state.page == "student_join":
         else:
             r_code = st.session_state.student_joined_room
             s_name = st.session_state.student_joined_name
+            ensure_room_exists(r_code)
+            active_mode = room_settings.get(r_code, {}).get("model_mode", "auto")
             
             with st.container(border=True):
                 st.success(f"Verbunden mit Raum **{r_code}** als **{s_name}**")
-                st.markdown("#### 🖥️ Bildschirmfreigabe & 10-Sekunden-Check")
-                st.caption("Starte die Bildschirmfreigabe – alle 10 Sekunden wird ein Frame geprüft, sichtbar angezeigt und nur bei Statusänderung im Lehrer-Verlauf vermerkt.")
+                st.markdown("#### 🖥️ Live-Bildschirmübertragung (alle 10 Sek.)")
+                st.caption("Teile deinen Bildschirm oder ein Fenster – alle 10 Sekunden wird automatisch ein Live-Frame ausgewertet und nur bei bestätigter Statusänderung protokolliert.")
 
-                sim_mode = st.selectbox(
-                    "Simulierter Bildschirminhalt für den Test (ohne Datei-Upload)",
-                    ["Unterrichtsrelevant (Goodnotes / Arbeitsblatt)", "Recherche (Google / Wikipedia)", "Ablenkung (YouTube / ChatGPT / Spiel)"],
-                    key="sim_screen_mode"
-                )
+                payload = live_screen_share_component()
 
-                if not st.session_state.screen_sharing_active:
-                    if not st.session_state.confirm_share_screen:
-                        if st.button("🖥️ Bildschirm teilen", key="share_screen_btn"):
-                            st.session_state.confirm_share_screen = True
-                            st.rerun()
-                    else:
-                        st.warning("⚠️ **Möchtest du deinen Bildschirm jetzt wirklich teilen?**")
-                        sc_ja, sc_nein, _ = st.columns([1, 1, 2])
-                        with sc_ja:
-                            if st.button("Ja, teilen", key="yes_share_screen"):
-                                st.session_state.confirm_share_screen = False
-                                st.session_state.screen_sharing_active = True
-                                st.session_state.last_auto_check_ts = 0.0
-                                st.rerun()
-                        with sc_nein:
-                            if st.button("Nein", key="no_share_screen"):
-                                st.session_state.confirm_share_screen = False
-                                st.rerun()
-                else:
-                    if st.button("⏹️ Bildschirmfreigabe beenden", key="stop_share_screen"):
-                        st.session_state.screen_sharing_active = False
-                        st.rerun()
+                if isinstance(payload, dict) and "tick" in payload and "image" in payload:
+                    tick = int(payload["tick"])
+                    if tick > st.session_state.last_processed_tick and isinstance(payload["image"], str) and "," in payload["image"]:
+                        st.session_state.last_processed_tick = tick
+                        b64_data = payload["image"].split(",", 1)[1]
+                        img_bytes = base64.b64decode(b64_data)
+                        image = Image.open(io.BytesIO(img_bytes)).convert("RGB")
 
-                    now_ts = time.time()
-                    if now_ts - st.session_state.last_auto_check_ts >= 10.0:
-                        st.session_state.last_auto_check_ts = now_ts
-                        st.session_state.auto_check_count += 1
+                        color_code, status_label, confidence, source_used = classify_student_screen(image, active_mode)
                         now_str = datetime.now().strftime("%H:%M:%S")
-                        snap_img = build_test_screen_image(sim_mode, st.session_state.auto_check_count, now_str)
-                        color_code, status_label, confidence = classify_student_screen(snap_img)
 
-                        changed = False
+                        if st.session_state.pending_status_code == color_code:
+                            st.session_state.pending_status_streak += 1
+                        else:
+                            st.session_state.pending_status_code = color_code
+                            st.session_state.pending_status_streak = 1
+
+                        changed_in_room = False
+                        current_room_status = "green"
                         if r_code in shared_rooms and s_name in shared_rooms[r_code]:
                             student_entry = shared_rooms[r_code][s_name]
-                            prev_status = student_entry.get("status")
-                            student_entry["status"] = color_code
-                            student_entry["status_text"] = status_label
-                            student_entry["last_update"] = f"Um {now_str}"
+                            current_room_status = student_entry.get("status", "green")
 
-                            if color_code != prev_status:
-                                changed = True
+                            if color_code == current_room_status:
+                                student_entry["last_update"] = f"Um {now_str}"
+                            elif st.session_state.pending_status_streak >= 2:
+                                student_entry["status"] = color_code
+                                student_entry["status_text"] = status_label
+                                student_entry["last_update"] = f"Um {now_str}"
+                                changed_in_room = True
                                 student_entry["history"].insert(
-                                    0, (now_str, color_code, status_label, f"Status geändert ({int(confidence * 100)}%)")
+                                    0, (now_str, color_code, status_label, f"{source_used} ({int(confidence * 100)}%)")
                                 )
 
                         dot_map = {"green": "🟢", "red": "🔴", "orange": "🟠", "yellow": "🟡"}
                         dot = dot_map.get(color_code, "🟡")
-                        change_text = "Neu im Verlauf vermerkt" if changed else "Status unverändert (kein doppelter Eintrag)"
+                        if changed_in_room:
+                            info_txt = "Status geändert & im Verlauf vermerkt"
+                        elif color_code == current_room_status:
+                            info_txt = "Status unverändert"
+                        else:
+                            info_txt = f"Bestätigung {st.session_state.pending_status_streak}/2 für Statuswechsel"
+
                         st.session_state.last_student_feedback = (
-                            f"Check #{st.session_state.auto_check_count} um {now_str}: {dot} **{status_label}** ({int(confidence * 100)}%) • {change_text}"
+                            f"Check #{tick} um {now_str}: {dot} **{status_label}** "
+                            f"({int(confidence * 100)}% • {source_used}) — {info_txt}"
                         )
-                        st.session_state.last_snapshot_img = snap_img
+                        st.session_state.last_snapshot_img = image
 
-                    if st.session_state.last_student_feedback:
-                        st.info(st.session_state.last_student_feedback)
+                if st.session_state.last_student_feedback:
+                    st.info(st.session_state.last_student_feedback)
 
-                    if "last_snapshot_img" in st.session_state and st.session_state.last_snapshot_img is not None:
-                        st.image(
-                            st.session_state.last_snapshot_img,
-                            caption="Aktueller 10-Sekunden-Check (wird NICHT gespeichert oder an den Lehrer gesendet)",
-                            use_column_width=True
-                        )
-
-                    remaining = max(0, int(10 - (time.time() - st.session_state.last_auto_check_ts)))
-                    st.caption(f"Nächster automatischer Check in ca. {remaining} Sek...")
-                    time.sleep(1)
-                    st.rerun()
+                if "last_snapshot_img" in st.session_state and st.session_state.last_snapshot_img is not None:
+                    st.image(
+                        st.session_state.last_snapshot_img,
+                        caption="Zuletzt erfasstes Live-Frame (wird NICHT gespeichert oder an den Lehrer gesendet)",
+                        use_column_width=True
+                    )
 
         st.markdown("<br>", unsafe_allow_html=True)
         st.info("🔒 **Deine Privatsphäre ist geschützt.** Es werden keine Bilder an den Lehrer übertragen – nur der Status-Punkt.")
 
 
 # ==========================================
-# 3. LEHRER-DASHBOARD (KLASSENÜBERSICHT & KICK-SEKTION)
+# 3. LEHRER-DASHBOARD (KLASSENÜBERSICHT, MODELL-WAHL & KICK-SEKTION)
 # ==========================================
 elif st.session_state.page == "teacher_dashboard":
     if not st.session_state.teacher_room_code or st.session_state.teacher_room_code not in shared_rooms:
         new_code = str(random.randint(100000, 999999))
         while new_code in shared_rooms:
             new_code = str(random.randint(100000, 999999))
-        shared_rooms[new_code] = {}
+        ensure_room_exists(new_code)
         st.session_state.teacher_room_code = new_code
 
     display_code = st.session_state.teacher_room_code
+    ensure_room_exists(display_code)
     st.query_params["room"] = display_code
 
     col_t1, col_t2, col_t3, col_t4, col_t5 = st.columns([0.8, 3.8, 2, 1.8, 1.6])
@@ -498,6 +688,32 @@ elif st.session_state.page == "teacher_dashboard":
             st.rerun()
             
     st.markdown("---")
+
+    mode_labels = {
+        "auto": "Automatisch (höhere Genauigkeit)",
+        "custom": "Eigenes Modell (keras_model.h5)",
+        "clip": "Standard CLIP-Modell"
+    }
+    reverse_mode_labels = {v: k for k, v in mode_labels.items()}
+    current_mode_key = room_settings[display_code].get("model_mode", "auto")
+
+    with st.container(border=True):
+        m_col1, m_col2 = st.columns([2.2, 2.8])
+        with m_col1:
+            st.markdown("**🤖 KI-Modell für Auswertung**")
+            st.caption("Bei „Automatisch“ wird das Ergebnis mit der höheren Prozentzahl gewählt.")
+        with m_col2:
+            chosen_label = st.selectbox(
+                "KI-Modell wählen",
+                list(mode_labels.values()),
+                index=list(mode_labels.keys()).index(current_mode_key),
+                key="dash_model_select",
+                label_visibility="collapsed"
+            )
+            new_mode_key = reverse_mode_labels[chosen_label]
+            if new_mode_key != current_mode_key:
+                room_settings[display_code]["model_mode"] = new_mode_key
+                st.rerun()
     
     # Sicherheitsabfrage für Raum schließen
     if st.session_state.confirm_close:
@@ -508,6 +724,8 @@ elif st.session_state.page == "teacher_dashboard":
                 if st.button("Ja", key="yes_close"):
                     if display_code in shared_rooms:
                         del shared_rooms[display_code]
+                    if display_code in room_settings:
+                        del room_settings[display_code]
                     st.session_state.teacher_room_code = None
                     if "room" in st.query_params:
                         del st.query_params["room"]
@@ -522,7 +740,6 @@ elif st.session_state.page == "teacher_dashboard":
     students_dict = shared_rooms.get(display_code, {})
     student_names = list(students_dict.keys())
 
-    # Aktualisieren-Button Bereich
     c_head1, c_head2 = st.columns([5, 1.5])
     with c_head1:
         st.subheader(f"Verbundene Schüler ({len(student_names)})")
@@ -657,6 +874,9 @@ elif st.session_state.page == "teacher_settings":
     st.markdown("### ⚙️ ClassWork AI: Einstellungen")
     st.markdown("---")
     
+    has_h5 = os.path.exists("keras_model.h5")
+    has_labels = os.path.exists("labels.txt")
+
     with st.container(border=True):
         st.markdown("#### 👤 Profil & Account")
         st.write("Eingeloggt als: **Lehrer Max M.** (Schule Musterstadt)")
@@ -666,7 +886,9 @@ elif st.session_state.page == "teacher_settings":
     with st.container(border=True):
         st.markdown("#### 🛠️ Systemeinstellungen")
         st.write("**Meldungs-Typen (🟢🔴🟠🟡):** Aktiv")
-        st.write("**KI-Modell:** Hugging Face CLIP (`openai/clip-vit-base-patch32`)")
+        st.write("**Standard-KI-Modell:** Hugging Face CLIP (`openai/clip-vit-base-patch32`)")
+        st.write(f"**Eigenes Modell (`keras_model.h5`):** {'Gefunden ✅' if has_h5 else 'Nicht im Ordner gefunden (Fallback auf CLIP)'}")
+        st.write(f"**Label-Datei (`labels.txt`):** {'Gefunden ✅' if has_labels else 'Nicht im Ordner gefunden'}")
         st.markdown("---")
         st.markdown("**Geräte-Verwaltung:**")
         st.checkbox("Schülermodus automatisch erzwingen", value=True)
