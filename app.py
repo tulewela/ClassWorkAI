@@ -2,6 +2,7 @@ import streamlit as st
 import streamlit.components.v1 as components
 import random
 import os
+import time
 import base64
 import io
 from datetime import datetime
@@ -271,12 +272,32 @@ def live_screen_share_component():
       const videoEl = document.getElementById("screenVideo");
       const canvasEl = document.getElementById("frameCanvas");
 
-      let mediaStream = null;
-      let captureTimer = null;
-      let tickCounter = 0;
+      if (!window.parent.__cwLiveShare) {
+        window.parent.__cwLiveShare = {
+          stream: null,
+          timer: null,
+          tick: 0,
+          active: false
+        };
+      }
+      const state = window.parent.__cwLiveShare;
+
+      function syncUiFromState() {
+        if (state.active && state.stream) {
+          startBtn.style.display = "none";
+          stopBtn.style.display = "inline-block";
+          videoEl.srcObject = state.stream;
+          videoEl.play().catch(() => {});
+          statusEl.textContent = "🖥️ Bildschirm geteilt – Checks #" + state.tick + " (alle 10 Sek.)";
+        } else {
+          startBtn.style.display = "inline-block";
+          stopBtn.style.display = "none";
+          statusEl.textContent = "Kein Bildschirm geteilt – es werden keine Checks gesendet.";
+        }
+      }
 
       function captureAndSendFrame() {
-        if (!mediaStream || videoEl.readyState < 2) return;
+        if (!state.active || !state.stream || videoEl.readyState < 2) return;
         const w = videoEl.videoWidth;
         const h = videoEl.videoHeight;
         if (!w || !h) return;
@@ -289,33 +310,32 @@ def live_screen_share_component():
         const ctx = canvasEl.getContext("2d");
         ctx.drawImage(videoEl, 0, 0, canvasEl.width, canvasEl.height);
         const dataUrl = canvasEl.toDataURL("image/jpeg", 0.68);
-        tickCounter += 1;
+        state.tick += 1;
 
-        statusEl.textContent = "🖥️ Bildschirm geteilt – Screenshot #" + tickCounter + " gesendet (alle 10 Sek.)";
+        statusEl.textContent = "🖥️ Bildschirm geteilt – Screenshot #" + state.tick + " gesendet (alle 10 Sek.)";
         sendValueToStreamlit({
           sharing: true,
-          tick: tickCounter,
+          tick: state.tick,
           ts: Date.now(),
           image: dataUrl
         });
       }
 
       function stopSharing() {
-        if (captureTimer) {
-          clearInterval(captureTimer);
-          captureTimer = null;
+        state.active = false;
+        if (state.timer) {
+          clearInterval(state.timer);
+          state.timer = null;
         }
-        if (mediaStream) {
-          mediaStream.getTracks().forEach(t => t.stop());
-          mediaStream = null;
+        if (state.stream) {
+          state.stream.getTracks().forEach(t => t.stop());
+          state.stream = null;
         }
         videoEl.srcObject = null;
-        startBtn.style.display = "inline-block";
-        stopBtn.style.display = "none";
-        statusEl.textContent = "Bildschirmfreigabe beendet – keine Checks mehr.";
+        syncUiFromState();
         sendValueToStreamlit({
           sharing: false,
-          tick: tickCounter,
+          tick: state.tick,
           ts: Date.now(),
           image: null
         });
@@ -334,10 +354,13 @@ def live_screen_share_component():
         }
 
         try {
-          mediaStream = await navigator.mediaDevices.getDisplayMedia({
+          const mediaStream = await navigator.mediaDevices.getDisplayMedia({
             video: { frameRate: 5 },
             audio: false
           });
+
+          state.stream = mediaStream;
+          state.active = true;
 
           const [track] = mediaStream.getVideoTracks();
           if (track) {
@@ -347,23 +370,23 @@ def live_screen_share_component():
           videoEl.srcObject = mediaStream;
           await videoEl.play();
 
-          startBtn.style.display = "none";
-          stopBtn.style.display = "inline-block";
+          syncUiFromState();
           statusEl.textContent = "🖥️ Bildschirm geteilt – Live-Übertragung aktiv (erster Check in 10 Sek.)";
 
           sendValueToStreamlit({
             sharing: true,
-            tick: tickCounter,
+            tick: state.tick,
             ts: Date.now(),
             image: null
           });
 
-          captureTimer = setInterval(captureAndSendFrame, 10000);
+          if (state.timer) clearInterval(state.timer);
+          state.timer = setInterval(captureAndSendFrame, 10000);
         } catch (err) {
           statusEl.textContent = "Freigabe nicht gestartet oder abgelehnt – keine Checks aktiv.";
           sendValueToStreamlit({
             sharing: false,
-            tick: tickCounter,
+            tick: state.tick,
             ts: Date.now(),
             image: null
           });
@@ -371,9 +394,10 @@ def live_screen_share_component():
       });
 
       stopBtn.addEventListener("click", stopSharing);
+      syncUiFromState();
     </script>
     """
-    return components.html(html_code, height=140)
+    return components.html(html_code, height=140, key="cw_live_share_comp")
 
 @st.cache_resource
 def get_shared_rooms():
@@ -604,7 +628,7 @@ elif st.session_state.page == "student_join":
             with st.container(border=True):
                 payload = live_screen_share_component()
 
-                if isinstance(payload, dict):
+                if isinstance(payload, dict) and "sharing" in payload:
                     is_sharing_now = bool(payload.get("sharing", False))
                     st.session_state.screen_sharing_active = is_sharing_now
                     if r_code in shared_rooms and s_name in shared_rooms[r_code]:
@@ -763,10 +787,12 @@ elif st.session_state.page == "teacher_dashboard":
     students_dict = shared_rooms.get(display_code, {})
     student_names = list(students_dict.keys())
 
-    c_head1, c_head2 = st.columns([5, 1.5])
+    c_head1, c_head2, c_head3 = st.columns([4.5, 1.8, 1.5])
     with c_head1:
         st.subheader(f"Verbundene Schüler ({len(student_names)})")
     with c_head2:
+        auto_refresh = st.checkbox("Auto-Update (5s)", value=False, key="dash_auto_refresh")
+    with c_head3:
         if st.button("🔄 Aktualisieren", key="refresh_dashboard"):
             st.rerun()
 
@@ -840,6 +866,10 @@ elif st.session_state.page == "teacher_dashboard":
 
     st.markdown("<br>", unsafe_allow_html=True)
     st.markdown("<div style='text-align: center; background: #F8FAFC; padding: 12px; border-radius: 14px; font-weight: 500;'>🖥️ Bildschirm geteilt &nbsp;|&nbsp; 🟢 Unterrichtsrelevant &nbsp;|&nbsp; 🔴 Ablenkung &nbsp;|&nbsp; 🟠 Recherche &nbsp;|&nbsp; 🟡 Unsicher</div>", unsafe_allow_html=True)
+
+    if auto_refresh:
+        time.sleep(5)
+        st.rerun()
 
 elif st.session_state.page == "student_detail":
     col_t1, col_t2, col_t3 = st.columns([4, 2, 4])
