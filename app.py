@@ -23,7 +23,6 @@ except Exception:
     except Exception:
         TF_AVAILABLE = False
 
-# 1. Seitengestaltung & Fix gegen Scrollen auf Startseite
 st.set_page_config(
     page_title="ClassWork AI",
     page_icon="🏫",
@@ -31,44 +30,25 @@ st.set_page_config(
     initial_sidebar_state="collapsed"
 )
 
-# 2. Custom CSS für den perfekten Startbildschirm, Dark-Mode-Fix & weiße Raum-Badge-Schrift
 st.markdown("""
     <style>
-    /* Erzwinge konsistentes, sauberes Design auch bei aktivem Browser-Dark-Mode */
     [data-testid="stAppViewContainer"], .stApp {
         background-color: #FFFFFF !important;
         color: #2D3748 !important;
     }
-    
-    /* Text- und Überschriftenfarben im hellen Stil fixieren (außer Badge) */
     h1, h2, h3, h4, h5, h6, p, span:not(.room-badge), label {
         color: #2D3748 !important;
     }
-
-    /* Streamlit Standard-Elemente ausblenden */
     #MainMenu {visibility: hidden;}
     footer {visibility: hidden;}
     header {visibility: hidden;}
 
-    /* Interne JS-Trigger-Buttons optisch komplett ausblenden */
-    button[kind="secondary"]:has(div:contains("__cw_")),
-    button:has(p:contains("__cw_")) {
-        position: fixed !important;
-        left: -9999px !important;
-        opacity: 0 !important;
-        width: 1px !important;
-        height: 1px !important;
-        pointer-events: none !important;
-    }
-    
-    /* ECHTE GROSSE QUADRATISCHE BUTTONS FÜR DEN STARTBILDSCHIRM (HTML-basiert) */
     .home-btn-container {
         display: flex;
         justify-content: center;
         gap: 30px;
         margin-top: 30px;
     }
-    
     .home-custom-btn {
         background-color: #7AC4C3 !important;
         color: #FFFFFF !important;
@@ -88,21 +68,16 @@ st.markdown("""
         line-height: 1.4;
         text-shadow: 0 2px 4px rgba(0, 0, 0, 0.2);
     }
-    
     .home-custom-btn:hover {
         background-color: #65B3B2 !important;
         border-color: #287271 !important;
         transform: translateY(-3px);
         color: #FFFFFF !important;
     }
-    
-    /* Normale Buttons auf den Unterseiten */
     div.stButton > button {
         border-radius: 14px;
         font-weight: 600;
     }
-    
-    /* Eingabefelder weich abgerundet */
     .stTextInput input {
         border-radius: 16px !important;
         border: 2px solid #CBD5E0 !important;
@@ -111,8 +86,6 @@ st.markdown("""
         background-color: #FAFCFF !important;
         color: #2D3748 !important;
     }
-
-    /* Raum-Badge (Erzwungene weiße Schrift) */
     .room-badge {
         background-color: #7AC4C3 !important;
         color: #FFFFFF !important;
@@ -128,14 +101,12 @@ st.markdown("""
     </style>
 """, unsafe_allow_html=True)
 
-# Hilfsfunktion zum sicheren Laden deines PNG-Logos
 def render_logo(width=80):
     if os.path.exists("ClassWorkAILogo.png"):
         st.image("ClassWorkAILogo.png", width=width)
     else:
-        st.markdown(f"<h3 style='margin:0;'>Logo fehlt (ClassWorkAILogo.png hochladen)</h3>", unsafe_allow_html=True)
+        st.markdown("<h3 style='margin:0;'>Logo fehlt (ClassWorkAILogo.png hochladen)</h3>", unsafe_allow_html=True)
 
-# HUGGING FACE KI-MODELL LADEN (explizit auf PyTorch "pt" gesetzt)
 @st.cache_resource
 def load_ai_classifier():
     return pipeline(
@@ -144,7 +115,6 @@ def load_ai_classifier():
         framework="pt"
     )
 
-# EIGENES TEACHABLE-MACHINE KERAS-MODELL (.h5 + labels.txt) LADEN
 @st.cache_resource
 def load_custom_tm_model(model_path="keras_model.h5", labels_path="labels.txt"):
     if not TF_AVAILABLE or tf_load_model is None:
@@ -176,7 +146,6 @@ def map_label_to_status(raw_label: str):
         return "yellow", "Unsicher"
     return "green", "Unterrichtsrelevant"
 
-# CLIP-Klassifizierung mit klaren, kompakten Labels
 def classify_with_clip(image: Image.Image):
     classifier = load_ai_classifier()
 
@@ -203,7 +172,6 @@ def classify_with_clip(image: Image.Image):
         return "orange", "Recherche", top_score, "CLIP"
     return "yellow", "Unsicher", top_score, "CLIP"
 
-# Klassifizierung mit eigenem Teachable-Machine-Modell (.h5)
 def classify_with_custom_model(image: Image.Image):
     model, labels = load_custom_tm_model()
     if model is None or not labels:
@@ -222,7 +190,6 @@ def classify_with_custom_model(image: Image.Image):
     except Exception:
         return None
 
-# Gemeinsame Klassifizierungs-Funktion je nach gewähltem Modus im Raum
 def classify_student_screen(image: Image.Image, model_mode: str = "auto"):
     if model_mode == "custom":
         custom_res = classify_with_custom_model(image)
@@ -241,7 +208,6 @@ def classify_student_screen(image: Image.Image, model_mode: str = "auto"):
     clip_res = classify_with_clip(image)
     return clip_res[0], clip_res[1], clip_res[2], "Auto -> CLIP"
 
-# Echte Live-Bildschirmfreigabe über getDisplayMedia + automatischer 10s-Screenshot-Versand
 def live_screen_share_component():
     html_code = """
     <div style="font-family: sans-serif; padding: 8px 0;">
@@ -275,6 +241,20 @@ def live_screen_share_component():
     </div>
 
     <script>
+      const sendToStreamlit = (data) => {
+        window.parent.postMessage({
+          isStreamlitMessage: true,
+          type: "streamlit:setComponentValue",
+          value: data
+        }, "*");
+      };
+
+      window.parent.postMessage({
+        isStreamlitMessage: true,
+        type: "streamlit:componentReady",
+        apiVersion: 1
+      }, "*");
+
       const startBtn = document.getElementById("startShareBtn");
       const stopBtn = document.getElementById("stopShareBtn");
       const statusEl = document.getElementById("shareStatus");
@@ -285,29 +265,7 @@ def live_screen_share_component():
       let captureTimer = null;
       let tickCounter = 0;
 
-      function triggerParentButton(btnText) {
-        try {
-          const doc = window.parent.document;
-          const buttons = doc.querySelectorAll("button");
-          for (const b of buttons) {
-            if (b.innerText && b.innerText.trim() === btnText) {
-              b.click();
-              return true;
-            }
-          }
-        } catch (e) {}
-        return false;
-      }
-
-      function setParentSharingState(isSharing) {
-        try {
-          if (!window.parent.__cwState) window.parent.__cwState = {};
-          window.parent.__cwState.sharing = isSharing;
-        } catch (e) {}
-        triggerParentButton(isSharing ? "__cw_share_on__" : "__cw_share_off__");
-      }
-
-      function captureAndTriggerUpload() {
+      function captureFrame(isInitial) {
         if (!mediaStream || videoEl.readyState < 2) return;
         const w = videoEl.videoWidth;
         const h = videoEl.videoHeight;
@@ -323,15 +281,13 @@ def live_screen_share_component():
         const dataUrl = canvasEl.toDataURL("image/jpeg", 0.68);
         tickCounter += 1;
 
-        try {
-          if (!window.parent.__cwState) window.parent.__cwState = {};
-          window.parent.__cwState.sharing = true;
-          window.parent.__cwState.tick = tickCounter;
-          window.parent.__cwState.image = dataUrl;
-        } catch (e) {}
-
-        statusEl.textContent = "🟢 Bildschirm geteilt – Screenshot #" + tickCounter + " wird ausgewertet (alle 10 Sek.)";
-        triggerParentButton("__cw_process_frame__");
+        statusEl.textContent = "🟢 Bildschirm geteilt – Screenshot #" + tickCounter + " erfasst (alle 10 Sek.)";
+        sendToStreamlit({
+          sharing: true,
+          tick: tickCounter,
+          ts: Date.now(),
+          image: isInitial ? null : dataUrl
+        });
       }
 
       function stopSharing() {
@@ -347,7 +303,12 @@ def live_screen_share_component():
         startBtn.style.display = "inline-block";
         stopBtn.style.display = "none";
         statusEl.textContent = "Bildschirmfreigabe beendet – keine Checks mehr.";
-        setParentSharingState(false);
+        sendToStreamlit({
+          sharing: false,
+          tick: tickCounter,
+          ts: Date.now(),
+          image: null
+        });
       }
 
       startBtn.addEventListener("click", async () => {
@@ -378,54 +339,33 @@ def live_screen_share_component():
 
           startBtn.style.display = "none";
           stopBtn.style.display = "inline-block";
-          statusEl.textContent = "🟢 Bildschirm geteilt – erster Screenshot in 10 Sekunden...";
-          setParentSharingState(true);
+          statusEl.textContent = "🟢 Bildschirm geteilt – Live-Übertragung aktiv (Checks alle 10 Sek.)";
 
-          captureTimer = setInterval(captureAndTriggerUpload, 10000);
+          // Sofort Freigabe-Status melden, ohne Stream zu unterbrechen
+          sendToStreamlit({
+            sharing: true,
+            tick: 0,
+            ts: Date.now(),
+            image: null
+          });
+
+          captureTimer = setInterval(() => captureFrame(false), 10000);
         } catch (err) {
           statusEl.textContent = "Freigabe nicht gestartet oder abgelehnt – keine Checks aktiv.";
-          setParentSharingState(false);
+          sendToStreamlit({
+            sharing: false,
+            tick: tickCounter,
+            ts: Date.now(),
+            image: null
+          });
         }
       });
 
       stopBtn.addEventListener("click", stopSharing);
     </script>
     """
-    components.html(html_code, height=130)
+    return components.html(html_code, height=130)
 
-# Bridge-Komponente, die das aktuell im Parent abgelegte Frame in den Component-Wert liest
-def frame_reader_component(nonce: int):
-    html_code = f"""
-    <div style="display:none;" data-nonce="{nonce}"></div>
-    <script>
-      const sendToStreamlit = (data) => {{
-        window.parent.postMessage({{
-          isStreamlitMessage: true,
-          type: "streamlit:setComponentValue",
-          value: data
-        }}, "*");
-      }};
-      window.parent.postMessage({{
-        isStreamlitMessage: true,
-        type: "streamlit:componentReady",
-        apiVersion: 1
-      }}, "*");
-      try {{
-        const st = window.parent.__cwState || {{}};
-        sendToStreamlit({{
-          nonce: {nonce},
-          sharing: Boolean(st.sharing),
-          tick: Number(st.tick || 0),
-          image: st.image || null
-        }});
-      }} catch (e) {{
-        sendToStreamlit({{ nonce: {nonce}, sharing: false, tick: 0, image: null }});
-      }}
-    </script>
-    """
-    return components.html(html_code, height=1)
-
-# GEMEINSAMER SERVER-SPEICHER für Räume & Schüler-Daten über alle Tabs hinweg
 @st.cache_resource
 def get_shared_rooms():
     return {}
@@ -444,53 +384,35 @@ def ensure_room_exists(r_code: str):
     if r_code not in room_settings:
         room_settings[r_code] = {"model_mode": "auto"}
 
-# Session State Initialisierung
 if "page" not in st.session_state:
     st.session_state.page = "home"
-
 if "teacher_room_code" not in st.session_state:
     st.session_state.teacher_room_code = None
-
 if "student_joined_room" not in st.session_state:
     st.session_state.student_joined_room = None
-
 if "student_joined_name" not in st.session_state:
     st.session_state.student_joined_name = None
-
 if "confirm_close" not in st.session_state:
     st.session_state.confirm_close = False
-
 if "confirm_leave" not in st.session_state:
     st.session_state.confirm_leave = False
-
 if "confirm_kick_dash" not in st.session_state:
     st.session_state.confirm_kick_dash = False
-
 if "last_processed_tick" not in st.session_state:
     st.session_state.last_processed_tick = 0
-
 if "screen_sharing_active" not in st.session_state:
     st.session_state.screen_sharing_active = False
-
-if "bridge_nonce" not in st.session_state:
-    st.session_state.bridge_nonce = 1
-
 if "pending_status_code" not in st.session_state:
     st.session_state.pending_status_code = None
-
 if "pending_status_streak" not in st.session_state:
     st.session_state.pending_status_streak = 0
-
 if "last_student_feedback" not in st.session_state:
     st.session_state.last_student_feedback = None
-
 if "last_snapshot_img" not in st.session_state:
     st.session_state.last_snapshot_img = None
-
 if "selected_student" not in st.session_state:
     st.session_state.selected_student = "Anna S."
 
-# Query Parameters abfangen: Schüler-Sitzung hat beim Reload Vorrang und bleibt in der Schüleransicht
 query_params = st.query_params
 
 if "student" in query_params and "room" in query_params:
@@ -526,7 +448,6 @@ if "action" in query_params and query_params["action"] == "host":
             new_code = str(random.randint(100000, 999999))
         ensure_room_exists(new_code)
         st.session_state.teacher_room_code = new_code
-    
     st.session_state.confirm_close = False
     st.session_state.page = "teacher_dashboard"
     if "action" in st.query_params:
@@ -548,10 +469,6 @@ def navigate_to(page_name):
             st.query_params["student"] = st.session_state.student_joined_name
     st.rerun()
 
-
-# ==========================================
-# 1. STARTBILDSCHIRM (HOME)
-# ==========================================
 if st.session_state.page == "home":
     top_left_col, _ = st.columns([1, 11])
     with top_left_col:
@@ -570,10 +487,6 @@ if st.session_state.page == "home":
     st.markdown("<div style='margin-top: 35px;'></div>", unsafe_allow_html=True)
     st.markdown("<p style='text-align: center; color: #A0AEC0; font-size: 13px;'>KI-Analyse im Hintergrund, ohne Video</p>", unsafe_allow_html=True)
 
-
-# ==========================================
-# 2. SCHÜLER-ANSICHT (RAUM BEITRETEN & LIVE-BILDSCHIRMTEILUNG)
-# ==========================================
 elif st.session_state.page == "student_join":
     col_t1, col_t2, col_t3 = st.columns([1, 7, 3])
     with col_t1:
@@ -596,7 +509,6 @@ elif st.session_state.page == "student_join":
             
     st.markdown("---")
 
-    # Sicherheitsabfrage für Raum verlassen (Schüler)
     if st.session_state.confirm_leave:
         with st.container(border=True):
             st.warning("⚠️ **Möchtest du den Raum wirklich verlassen?**")
@@ -684,40 +596,19 @@ elif st.session_state.page == "student_join":
 
             with st.container(border=True):
                 st.success(f"Verbunden mit Raum **{r_code}** als **{s_name}** — **{share_badge}**")
-                st.markdown("#### 🖥️ Bildschirmteilung & automatischer 10-Sekunden-Check")
-                st.caption("Nur wenn du deinen Bildschirm teilst, erscheint 🖥️ und alle 10 Sekunden wird ein Screenshot analysiert.")
+                st.markdown("#### 🖥️ Bildschirmteilung & automatische 10-Sekunden-Analyse")
+                st.caption("Klicke auf „Bildschirm teilen“ – der Status wird automatisch übermittelt und alle 10 Sekunden ein Screenshot analysiert.")
 
-                live_screen_share_component()
+                payload = live_screen_share_component()
 
-                # Automatische Trigger-Buttons (werden per JS ausgelöst und per CSS versteckt)
-                if st.button("__cw_share_on__", key="cw_btn_share_on"):
-                    st.session_state.screen_sharing_active = True
-                    if r_code in shared_rooms and s_name in shared_rooms[r_code]:
-                        shared_rooms[r_code][s_name]["screen_shared"] = True
-                    st.session_state.bridge_nonce += 1
-                    st.rerun()
-
-                if st.button("__cw_share_off__", key="cw_btn_share_off"):
-                    st.session_state.screen_sharing_active = False
-                    if r_code in shared_rooms and s_name in shared_rooms[r_code]:
-                        shared_rooms[r_code][s_name]["screen_shared"] = False
-                    st.session_state.bridge_nonce += 1
-                    st.rerun()
-
-                if st.button("__cw_process_frame__", key="cw_btn_process"):
-                    st.session_state.bridge_nonce += 1
-                    st.rerun()
-
-                bridge_payload = frame_reader_component(st.session_state.bridge_nonce)
-
-                if isinstance(bridge_payload, dict):
-                    is_sharing_now = bool(bridge_payload.get("sharing", False))
+                if isinstance(payload, dict):
+                    is_sharing_now = bool(payload.get("sharing", False))
                     st.session_state.screen_sharing_active = is_sharing_now
                     if r_code in shared_rooms and s_name in shared_rooms[r_code]:
                         shared_rooms[r_code][s_name]["screen_shared"] = is_sharing_now
 
-                    tick = int(bridge_payload.get("tick", 0))
-                    img_data_url = bridge_payload.get("image")
+                    tick = int(payload.get("tick", 0))
+                    img_data_url = payload.get("image")
 
                     if (
                         is_sharing_now
@@ -785,10 +676,6 @@ elif st.session_state.page == "student_join":
         st.markdown("<br>", unsafe_allow_html=True)
         st.info("🔒 **Deine Privatsphäre ist geschützt.** Es werden keine Bilder an den Lehrer übertragen – nur der Status-Punkt.")
 
-
-# ==========================================
-# 3. LEHRER-DASHBOARD (KLASSENÜBERSICHT, MODELL-WAHL & KICK-SEKTION)
-# ==========================================
 elif st.session_state.page == "teacher_dashboard":
     if not st.session_state.teacher_room_code or st.session_state.teacher_room_code not in shared_rooms:
         new_code = str(random.randint(100000, 999999))
@@ -844,7 +731,6 @@ elif st.session_state.page == "teacher_dashboard":
                 room_settings[display_code]["model_mode"] = new_mode_key
                 st.rerun()
     
-    # Sicherheitsabfrage für Raum schließen
     if st.session_state.confirm_close:
         with st.container(border=True):
             st.warning("⚠️ **Möchtest du den Raum wirklich schließen?** Alle verbundenen Schüler werden getrennt.")
@@ -918,7 +804,6 @@ elif st.session_state.page == "teacher_dashboard":
                                     st.session_state.selected_student = name
                                     navigate_to("student_detail")
 
-        # Direkte Schüler-Verwaltung & Rausschmeiß-Bereich im Dashboard
         st.markdown("<br>", unsafe_allow_html=True)
         with st.container(border=True):
             st.markdown("#### 🛠️ Schüler-Verwaltung (Raum verlassen erzwingen)")
@@ -948,10 +833,6 @@ elif st.session_state.page == "teacher_dashboard":
     st.markdown("<br>", unsafe_allow_html=True)
     st.markdown("<div style='text-align: center; background: #F8FAFC; padding: 12px; border-radius: 14px; font-weight: 500;'>🖥️ Bildschirm geteilt &nbsp;|&nbsp; 🟢 Unterrichtsrelevant &nbsp;|&nbsp; 🔴 Ablenkung &nbsp;|&nbsp; 🟠 Recherche &nbsp;|&nbsp; 🟡 Unsicher</div>", unsafe_allow_html=True)
 
-
-# ==========================================
-# 4. SCHÜLER-DETAILANSICHT (LIVE-HISTORIE)
-# ==========================================
 elif st.session_state.page == "student_detail":
     col_t1, col_t2, col_t3 = st.columns([4, 2, 4])
     with col_t1:
@@ -989,10 +870,6 @@ elif st.session_state.page == "student_detail":
     st.markdown("<br>", unsafe_allow_html=True)
     st.markdown("<div style='text-align: center; background: #F8FAFC; padding: 12px; border-radius: 14px; font-weight: 500;'>🖥️ Bildschirm geteilt &nbsp;|&nbsp; 🟢 Unterrichtsrelevant &nbsp;|&nbsp; 🔴 Ablenkung &nbsp;|&nbsp; 🟠 Recherche &nbsp;|&nbsp; 🟡 Unsicher</div>", unsafe_allow_html=True)
 
-
-# ==========================================
-# 5. LEHRER-EINSTELLUNGEN
-# ==========================================
 elif st.session_state.page == "teacher_settings":
     col_t1, col_t2 = st.columns([8, 2])
     with col_t1:
