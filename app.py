@@ -241,11 +241,20 @@ def live_screen_share_component():
     </div>
 
     <script>
-      const sendToStreamlit = (data) => {
+      const sendValueToStreamlit = (val) => {
         window.parent.postMessage({
           isStreamlitMessage: true,
           type: "streamlit:setComponentValue",
-          value: data
+          value: val,
+          dataType: "json"
+        }, "*");
+      };
+
+      const setFrameHeight = (h) => {
+        window.parent.postMessage({
+          isStreamlitMessage: true,
+          type: "streamlit:setFrameHeight",
+          height: h
         }, "*");
       };
 
@@ -254,6 +263,7 @@ def live_screen_share_component():
         type: "streamlit:componentReady",
         apiVersion: 1
       }, "*");
+      setFrameHeight(140);
 
       const startBtn = document.getElementById("startShareBtn");
       const stopBtn = document.getElementById("stopShareBtn");
@@ -265,7 +275,7 @@ def live_screen_share_component():
       let captureTimer = null;
       let tickCounter = 0;
 
-      function captureFrame(isInitial) {
+      function captureAndSendFrame() {
         if (!mediaStream || videoEl.readyState < 2) return;
         const w = videoEl.videoWidth;
         const h = videoEl.videoHeight;
@@ -281,12 +291,12 @@ def live_screen_share_component():
         const dataUrl = canvasEl.toDataURL("image/jpeg", 0.68);
         tickCounter += 1;
 
-        statusEl.textContent = "🟢 Bildschirm geteilt – Screenshot #" + tickCounter + " erfasst (alle 10 Sek.)";
-        sendToStreamlit({
+        statusEl.textContent = "🖥️ Bildschirm geteilt – Screenshot #" + tickCounter + " gesendet (alle 10 Sek.)";
+        sendValueToStreamlit({
           sharing: true,
           tick: tickCounter,
           ts: Date.now(),
-          image: isInitial ? null : dataUrl
+          image: dataUrl
         });
       }
 
@@ -303,7 +313,7 @@ def live_screen_share_component():
         startBtn.style.display = "inline-block";
         stopBtn.style.display = "none";
         statusEl.textContent = "Bildschirmfreigabe beendet – keine Checks mehr.";
-        sendToStreamlit({
+        sendValueToStreamlit({
           sharing: false,
           tick: tickCounter,
           ts: Date.now(),
@@ -339,20 +349,19 @@ def live_screen_share_component():
 
           startBtn.style.display = "none";
           stopBtn.style.display = "inline-block";
-          statusEl.textContent = "🟢 Bildschirm geteilt – Live-Übertragung aktiv (Checks alle 10 Sek.)";
+          statusEl.textContent = "🖥️ Bildschirm geteilt – Live-Übertragung aktiv (erster Check in 10 Sek.)";
 
-          // Sofort Freigabe-Status melden, ohne Stream zu unterbrechen
-          sendToStreamlit({
+          sendValueToStreamlit({
             sharing: true,
-            tick: 0,
+            tick: tickCounter,
             ts: Date.now(),
             image: null
           });
 
-          captureTimer = setInterval(() => captureFrame(false), 10000);
+          captureTimer = setInterval(captureAndSendFrame, 10000);
         } catch (err) {
           statusEl.textContent = "Freigabe nicht gestartet oder abgelehnt – keine Checks aktiv.";
-          sendToStreamlit({
+          sendValueToStreamlit({
             sharing: false,
             tick: tickCounter,
             ts: Date.now(),
@@ -364,7 +373,7 @@ def live_screen_share_component():
       stopBtn.addEventListener("click", stopSharing);
     </script>
     """
-    return components.html(html_code, height=130)
+    return components.html(html_code, height=140)
 
 @st.cache_resource
 def get_shared_rooms():
@@ -592,13 +601,7 @@ elif st.session_state.page == "student_join":
             ensure_room_exists(r_code)
             active_mode = room_settings.get(r_code, {}).get("model_mode", "auto")
 
-            share_badge = "🖥️ Bildschirm geteilt" if st.session_state.screen_sharing_active else "Kein Bildschirm geteilt"
-
             with st.container(border=True):
-                st.success(f"Verbunden mit Raum **{r_code}** als **{s_name}** — **{share_badge}**")
-                st.markdown("#### 🖥️ Bildschirmteilung & automatische 10-Sekunden-Analyse")
-                st.caption("Klicke auf „Bildschirm teilen“ – der Status wird automatisch übermittelt und alle 10 Sekunden ein Screenshot analysiert.")
-
                 payload = live_screen_share_component()
 
                 if isinstance(payload, dict):
@@ -660,6 +663,11 @@ elif st.session_state.page == "student_join":
                             f"({int(confidence * 100)}% • {source_used}) — {info_txt}"
                         )
                         st.session_state.last_snapshot_img = image
+
+                share_badge = "🖥️ Bildschirm geteilt" if st.session_state.screen_sharing_active else "Kein Bildschirm geteilt"
+                st.success(f"Verbunden mit Raum **{r_code}** als **{s_name}** — **{share_badge}**")
+                st.markdown("#### 🖥️ Bildschirmteilung & automatische 10-Sekunden-Analyse")
+                st.caption("Nur wenn du deinen Bildschirm teilst, wird 🖥️ an den Lehrer übermittelt und alle 10 Sekunden ein Screenshot klassifiziert.")
 
                 if not st.session_state.screen_sharing_active:
                     st.warning("Kein Bildschirm geteilt – es laufen aktuell keine Checks.")
