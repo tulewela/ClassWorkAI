@@ -3,7 +3,6 @@ import streamlit.components.v1 as components
 import random
 import os
 import time
-import base64
 import io
 from datetime import datetime
 import numpy as np
@@ -209,6 +208,31 @@ def classify_student_screen(image: Image.Image, model_mode: str = "auto"):
     clip_res = classify_with_clip(image)
     return clip_res[0], clip_res[1], clip_res[2], "Auto -> CLIP"
 
+def apply_classification_to_room(
+    r_code: str,
+    s_name: str,
+    color_code: str,
+    status_label: str,
+    confidence: float,
+    source_used: str,
+    tag_prefix: str = "📎 Upload"
+):
+    now_str = datetime.now().strftime("%H:%M:%S")
+    dot_map = {"green": "🟢", "red": "🔴", "orange": "🟠", "yellow": "🟡"}
+    dot = dot_map.get(color_code, "🟡")
+    pct = int(confidence * 100)
+
+    if r_code in shared_rooms and s_name in shared_rooms[r_code]:
+        student_entry = shared_rooms[r_code][s_name]
+        student_entry["status"] = color_code
+        student_entry["status_text"] = status_label
+        student_entry["last_update"] = f"{tag_prefix} ({now_str})"
+        student_entry["history"].insert(
+            0, (now_str, color_code, status_label, f"{tag_prefix}: {source_used} ({pct}%)")
+        )
+
+    return f"{dot} **{status_label}** ({pct}% • {source_used}) — um {now_str} an den Raum übermittelt"
+
 def live_screen_share_component():
     html_code = """
     <div style="font-family: sans-serif; padding: 8px 0;">
@@ -363,7 +387,7 @@ def live_screen_share_component():
       syncUiFromState();
     </script>
     """
-    components.html(html_code, height=140)  # type: ignore[call-arg] -> key wird in st.components.v1.html nicht unterstützt
+    components.html(html_code, height=140)
 
 @st.cache_resource
 def get_shared_rooms():
@@ -399,14 +423,14 @@ if "confirm_kick_dash" not in st.session_state:
     st.session_state.confirm_kick_dash = False
 if "last_processed_tick" not in st.session_state:
     st.session_state.last_processed_tick = 0
+if "last_uploaded_file_id" not in st.session_state:
+    st.session_state.last_uploaded_file_id = None
 if "screen_sharing_active" not in st.session_state:
     st.session_state.screen_sharing_active = False
-if "pending_status_code" not in st.session_state:
-    st.session_state.pending_status_code = None
-if "pending_status_streak" not in st.session_state:
-    st.session_state.pending_status_streak = 0
 if "last_student_feedback" not in st.session_state:
     st.session_state.last_student_feedback = None
+if "last_upload_feedback" not in st.session_state:
+    st.session_state.last_upload_feedback = None
 if "last_snapshot_img" not in st.session_state:
     st.session_state.last_snapshot_img = None
 if "selected_student" not in st.session_state:
@@ -521,10 +545,10 @@ elif st.session_state.page == "student_join":
                     st.session_state.student_joined_room = None
                     st.session_state.student_joined_name = None
                     st.session_state.last_processed_tick = 0
+                    st.session_state.last_uploaded_file_id = None
                     st.session_state.screen_sharing_active = False
-                    st.session_state.pending_status_code = None
-                    st.session_state.pending_status_streak = 0
                     st.session_state.last_student_feedback = None
+                    st.session_state.last_upload_feedback = None
                     st.session_state.last_snapshot_img = None
                     if "room" in st.query_params:
                         del st.query_params["room"]
@@ -570,10 +594,10 @@ elif st.session_state.page == "student_join":
                             st.session_state.student_joined_room = user_code
                             st.session_state.student_joined_name = clean_name
                             st.session_state.last_processed_tick = 0
+                            st.session_state.last_uploaded_file_id = None
                             st.session_state.screen_sharing_active = False
-                            st.session_state.pending_status_code = None
-                            st.session_state.pending_status_streak = 0
                             st.session_state.last_student_feedback = None
+                            st.session_state.last_upload_feedback = None
                             st.session_state.last_snapshot_img = None
                             st.query_params["room"] = user_code
                             st.query_params["student"] = clean_name
@@ -599,23 +623,14 @@ elif st.session_state.page == "student_join":
                     if r_code in shared_rooms and s_name in shared_rooms[r_code]:
                         shared_rooms[r_code][s_name]["screen_shared"] = st.session_state.screen_sharing_active
 
-                col_sync1, col_sync2 = st.columns([2, 1.2])
-                with col_sync1:
-                    share_badge = "🖥️ Bildschirm geteilt" if st.session_state.screen_sharing_active else "Kein Bildschirm geteilt"
-                    st.success(f"Verbunden mit Raum **{r_code}** als **{s_name}** — **{share_badge}**")
-                with col_sync2:
-                    auto_check_student = st.checkbox("10s-Check aktiv", value=True, key="student_auto_check")
+                share_badge = "🖥️ Bildschirm geteilt" if st.session_state.screen_sharing_active else "Kein Bildschirm geteilt"
+                st.success(f"Verbunden mit Raum **{r_code}** als **{s_name}** — **{share_badge}**")
+                st.markdown("#### 🖥️ Bildschirmteilung & Status-Abgleich")
+                st.caption("Klicke auf „Status abgleichen“, um den aktuellen Teilen-Status an den Raum zu übertragen.")
 
-                st.markdown("#### 🖥️ Bildschirmteilung & automatische 10-Sekunden-Analyse")
-                st.caption("Klicke auf „Bildschirm teilen“ und danach kurz auf „Status & Checks abgleichen“ (oder lass „10s-Check aktiv“ an).")
-
-                if st.button("🔄 Status & Checks abgleichen", key="sync_student_now"):
+                if st.button("🔄 Status abgleichen", key="sync_student_now"):
                     st.rerun()
 
-                # Liest das aktuelle Bild über ein kleines st.file_uploader-freies Hidden-Input oder Query-Tick
-                # Hinweis: Da components.html ohne Custom-Frontend-Paket kein direktes Python-Return bei postMessage liefert,
-                # nutzen wir hier einen sicheren Fallback über st.camera_input / Browser-Upload falls nötig –
-                # bzw. zeigen klar an, dass der Teilen-Status via cw_share synchronisiert wird.
                 current_tick = int(st.query_params.get("cw_tick", "0")) if str(st.query_params.get("cw_tick", "0")).isdigit() else 0
                 if st.session_state.screen_sharing_active and current_tick > st.session_state.last_processed_tick:
                     st.session_state.last_processed_tick = current_tick
@@ -624,18 +639,54 @@ elif st.session_state.page == "student_join":
                         shared_rooms[r_code][s_name]["screen_shared"] = True
                         shared_rooms[r_code][s_name]["last_update"] = f"🖥️ #{current_tick} ({now_str})"
                     st.session_state.last_student_feedback = (
-                        f"🖥️ Check #{current_tick} um {now_str}: Bildschirmfreigabe aktiv "
-                        f"(Modellmodus: {active_mode})"
+                        f"🖥️ Bildschirmfreigabe aktiv (#{current_tick} • {now_str})"
                     )
 
                 if not st.session_state.screen_sharing_active:
-                    st.warning("Kein Bildschirm geteilt – es laufen aktuell keine Checks.")
+                    st.warning("Kein Bildschirm geteilt.")
                 elif st.session_state.last_student_feedback:
                     st.info(st.session_state.last_student_feedback)
 
-                if auto_check_student and st.session_state.screen_sharing_active:
-                    time.sleep(10)
-                    st.rerun()
+            st.markdown("<br>", unsafe_allow_html=True)
+
+            # Zwischenschritt: Datei hochladen -> automatisch klassifizieren -> Live-Status ans Lehrer-Dashboard
+            with st.container(border=True):
+                st.markdown("#### 📎 Bild-Upload mit automatischer KI-Klassifizierung")
+                st.caption("Wähle einen Screenshot oder ein Bild aus – es wird sofort klassifiziert und live an das Lehrer-Dashboard übermittelt.")
+
+                uploaded_img_file = st.file_uploader(
+                    "Bilddatei hochladen (PNG, JPG, JPEG, WEBP)",
+                    type=["png", "jpg", "jpeg", "webp"],
+                    key="student_screen_upload"
+                )
+
+                if uploaded_img_file is not None:
+                    file_signature = f"{uploaded_img_file.name}_{uploaded_img_file.size}"
+                    pil_img = Image.open(io.BytesIO(uploaded_img_file.getvalue())).convert("RGB")
+                    st.session_state.last_snapshot_img = pil_img
+
+                    if st.session_state.last_uploaded_file_id != file_signature:
+                        st.session_state.last_uploaded_file_id = file_signature
+                        color_code, status_label, confidence, source_used = classify_student_screen(pil_img, active_mode)
+                        st.session_state.last_upload_feedback = apply_classification_to_room(
+                            r_code=r_code,
+                            s_name=s_name,
+                            color_code=color_code,
+                            status_label=status_label,
+                            confidence=confidence,
+                            source_used=source_used,
+                            tag_prefix="📎 Upload"
+                        )
+
+                if st.session_state.last_upload_feedback:
+                    st.success(f"Klassifiziert & live gesendet: {st.session_state.last_upload_feedback}")
+
+                if st.session_state.last_snapshot_img is not None:
+                    st.image(
+                        st.session_state.last_snapshot_img,
+                        caption="Klassifiziertes Bild",
+                        use_column_width=True
+                    )
 
         st.markdown("<br>", unsafe_allow_html=True)
         st.info("🔒 **Deine Privatsphäre ist geschützt.** Es werden keine Bilder an den Lehrer übertragen – nur der Status-Punkt.")
