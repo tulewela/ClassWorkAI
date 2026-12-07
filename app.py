@@ -3,7 +3,6 @@ import streamlit.components.v1 as components
 import random
 import os
 import time
-import base64
 import io
 from datetime import datetime
 import numpy as np
@@ -282,10 +281,15 @@ def live_screen_share_component():
           timer: null,
           tick: 0,
           active: false,
-          latestImage: null
+          latestImage: null,
+          capturedAt: null,
+          videoRef: null,
+          canvasRef: null
         };
       }
       const state = window.parent.__cwLiveShare;
+      state.videoRef = videoEl;
+      state.canvasRef = canvasEl;
 
       function syncQueryState(activeFlag, tickVal) {
         try {
@@ -310,24 +314,42 @@ def live_screen_share_component():
         }
       }
 
-      function captureFrameToState() {
-        if (!state.active || !state.stream || videoEl.readyState < 2) return;
-        const w = videoEl.videoWidth;
-        const h = videoEl.videoHeight;
+      function captureSingleFrame() {
+        const s = window.parent.__cwLiveShare;
+        if (!s || !s.active || !s.stream) return;
+        const tracks = s.stream.getVideoTracks();
+        if (!tracks || tracks.length === 0 || tracks[0].readyState !== "live") return;
+
+        const vid = s.videoRef || videoEl;
+        const cvs = s.canvasRef || canvasEl;
+        if (!vid || !cvs || vid.readyState < 2) return;
+
+        const w = vid.videoWidth;
+        const h = vid.videoHeight;
         if (!w || !h) return;
 
         const maxW = 800;
         const scale = w > maxW ? maxW / w : 1;
-        canvasEl.width = Math.floor(w * scale);
-        canvasEl.height = Math.floor(h * scale);
+        cvs.width = Math.floor(w * scale);
+        cvs.height = Math.floor(h * scale);
 
-        const ctx = canvasEl.getContext("2d");
-        ctx.drawImage(videoEl, 0, 0, canvasEl.width, canvasEl.height);
-        state.latestImage = canvasEl.toDataURL("image/jpeg", 0.68);
-        state.tick += 1;
+        const ctx = cvs.getContext("2d");
+        ctx.drawImage(vid, 0, 0, cvs.width, cvs.height);
 
-        statusEl.textContent = "🖥️ Bildschirm geteilt – Screenshot #" + state.tick + " erfasst (alle 10 Sek.)";
-        syncQueryState(true, state.tick);
+        s.latestImage = cvs.toDataURL("image/jpeg", 0.68);
+        s.tick += 1;
+        s.capturedAt = Date.now();
+
+        statusEl.textContent = "🖥️ Bildschirm geteilt – Screenshot #" + s.tick + " erfasst (alle 10 Sek.)";
+        syncQueryState(true, s.tick);
+      }
+
+      function ensureGlobalTimer() {
+        if (state.timer) {
+          clearInterval(state.timer);
+          state.timer = null;
+        }
+        state.timer = setInterval(captureSingleFrame, 10000);
       }
 
       function stopSharing() {
@@ -376,11 +398,9 @@ def live_screen_share_component():
           await videoEl.play();
 
           syncUiFromState();
-          statusEl.textContent = "🖥️ Bildschirm geteilt – erster Screenshot in 10 Sek. (oder sofort per Button)";
+          statusEl.textContent = "🖥️ Bildschirm geteilt – erster Screenshot in 10 Sek.";
           syncQueryState(true, state.tick);
-
-          if (state.timer) clearInterval(state.timer);
-          state.timer = setInterval(captureFrameToState, 10000);
+          ensureGlobalTimer();
         } catch (err) {
           statusEl.textContent = "Freigabe nicht gestartet oder abgelehnt – keine Checks aktiv.";
           syncQueryState(false, state.tick);
@@ -389,22 +409,21 @@ def live_screen_share_component():
 
       stopBtn.addEventListener("click", stopSharing);
       syncUiFromState();
+      if (state.active && state.stream && !state.timer) {
+        ensureGlobalTimer();
+      }
     </script>
     """
     components.html(html_code, height=140)
 
 def render_screenshot_to_upload_bridge():
-    """
-    Kopiert den aktuell im Browser erfassten Screenshot (__cwLiveShare.latestImage)
-    als echte Bilddatei in den sichtbaren st.file_uploader-Input im Hauptdokument,
-    sodass danach exakt derselbe Datei-Upload- & Klassifizierungs-Ablauf greift.
-    """
     html_code = """
     <script>
       (function() {
         const state = window.parent.__cwLiveShare;
         if (!state || !state.active || !state.latestImage) return;
-        if (window.parent.__cwLastInjectedTick === state.tick) return;
+        const marker = String(state.tick) + "_" + String(state.capturedAt || 0);
+        if (window.parent.__cwLastInjectedMarker === marker) return;
 
         try {
           const doc = window.parent.document;
@@ -428,7 +447,7 @@ def render_screenshot_to_upload_bridge():
           dt.items.add(file);
           fileInput.files = dt.files;
           fileInput.dispatchEvent(new Event("change", { bubbles: true }));
-          window.parent.__cwLastInjectedTick = state.tick;
+          window.parent.__cwLastInjectedMarker = marker;
         } catch (e) {}
       })();
     </script>
@@ -672,7 +691,7 @@ elif st.session_state.page == "student_join":
                 share_badge = "🖥️ Bildschirm geteilt" if st.session_state.screen_sharing_active else "Kein Bildschirm geteilt"
                 st.success(f"Verbunden mit Raum **{r_code}** als **{s_name}** — **{share_badge}**")
                 st.markdown("#### 🖥️ Bildschirmteilung & Status-Abgleich")
-                st.caption("Klicke auf „Status abgleichen“, um den aktuellen Teilen-Status an den Raum zu übertragen.")
+                st.caption("Klicke auf „Status abgleichen“, um den aktuellen Teilen-Status und neue Screenshots zu übernehmen.")
 
                 col_b1, col_b2 = st.columns([1.4, 1.6])
                 with col_b1:
@@ -699,7 +718,6 @@ elif st.session_state.page == "student_join":
 
             st.markdown("<br>", unsafe_allow_html=True)
 
-            # Datei-Upload (manuell oder automatisch aus dem geteilten Bildschirm über die Bridge)
             with st.container(border=True):
                 st.markdown("#### 📎 Bild-Upload mit automatischer KI-Klassifizierung")
                 st.caption("Wähle eine Bilddatei aus – oder lass Screenshots aus dem geteilten Bildschirm automatisch in den Upload einspeisen.")
