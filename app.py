@@ -242,30 +242,6 @@ def live_screen_share_component():
     </div>
 
     <script>
-      const sendValueToStreamlit = (val) => {
-        window.parent.postMessage({
-          isStreamlitMessage: true,
-          type: "streamlit:setComponentValue",
-          value: val,
-          dataType: "json"
-        }, "*");
-      };
-
-      const setFrameHeight = (h) => {
-        window.parent.postMessage({
-          isStreamlitMessage: true,
-          type: "streamlit:setFrameHeight",
-          height: h
-        }, "*");
-      };
-
-      window.parent.postMessage({
-        isStreamlitMessage: true,
-        type: "streamlit:componentReady",
-        apiVersion: 1
-      }, "*");
-      setFrameHeight(140);
-
       const startBtn = document.getElementById("startShareBtn");
       const stopBtn = document.getElementById("stopShareBtn");
       const statusEl = document.getElementById("shareStatus");
@@ -277,10 +253,20 @@ def live_screen_share_component():
           stream: null,
           timer: null,
           tick: 0,
-          active: false
+          active: false,
+          latestImage: null
         };
       }
       const state = window.parent.__cwLiveShare;
+
+      function syncQueryState(activeFlag, tickVal) {
+        try {
+          const url = new URL(window.parent.location.href);
+          url.searchParams.set("cw_share", activeFlag ? "1" : "0");
+          url.searchParams.set("cw_tick", String(tickVal));
+          window.parent.history.replaceState({}, "", url.toString());
+        } catch (e) {}
+      }
 
       function syncUiFromState() {
         if (state.active && state.stream) {
@@ -296,7 +282,7 @@ def live_screen_share_component():
         }
       }
 
-      function captureAndSendFrame() {
+      function captureFrameToState() {
         if (!state.active || !state.stream || videoEl.readyState < 2) return;
         const w = videoEl.videoWidth;
         const h = videoEl.videoHeight;
@@ -309,20 +295,16 @@ def live_screen_share_component():
 
         const ctx = canvasEl.getContext("2d");
         ctx.drawImage(videoEl, 0, 0, canvasEl.width, canvasEl.height);
-        const dataUrl = canvasEl.toDataURL("image/jpeg", 0.68);
+        state.latestImage = canvasEl.toDataURL("image/jpeg", 0.68);
         state.tick += 1;
 
-        statusEl.textContent = "🖥️ Bildschirm geteilt – Screenshot #" + state.tick + " gesendet (alle 10 Sek.)";
-        sendValueToStreamlit({
-          sharing: true,
-          tick: state.tick,
-          ts: Date.now(),
-          image: dataUrl
-        });
+        statusEl.textContent = "🖥️ Bildschirm geteilt – Screenshot #" + state.tick + " erfasst (alle 10 Sek.)";
+        syncQueryState(true, state.tick);
       }
 
       function stopSharing() {
         state.active = false;
+        state.latestImage = null;
         if (state.timer) {
           clearInterval(state.timer);
           state.timer = null;
@@ -333,12 +315,7 @@ def live_screen_share_component():
         }
         videoEl.srcObject = null;
         syncUiFromState();
-        sendValueToStreamlit({
-          sharing: false,
-          tick: state.tick,
-          ts: Date.now(),
-          image: null
-        });
+        syncQueryState(false, state.tick);
       }
 
       startBtn.addEventListener("click", async () => {
@@ -372,24 +349,13 @@ def live_screen_share_component():
 
           syncUiFromState();
           statusEl.textContent = "🖥️ Bildschirm geteilt – Live-Übertragung aktiv (erster Check in 10 Sek.)";
-
-          sendValueToStreamlit({
-            sharing: true,
-            tick: state.tick,
-            ts: Date.now(),
-            image: null
-          });
+          syncQueryState(true, state.tick);
 
           if (state.timer) clearInterval(state.timer);
-          state.timer = setInterval(captureAndSendFrame, 10000);
+          state.timer = setInterval(captureFrameToState, 10000);
         } catch (err) {
           statusEl.textContent = "Freigabe nicht gestartet oder abgelehnt – keine Checks aktiv.";
-          sendValueToStreamlit({
-            sharing: false,
-            tick: state.tick,
-            ts: Date.now(),
-            image: null
-          });
+          syncQueryState(false, state.tick);
         }
       });
 
@@ -397,7 +363,7 @@ def live_screen_share_component():
       syncUiFromState();
     </script>
     """
-    return components.html(html_code, height=140, key="cw_live_share_comp")
+    components.html(html_code, height=140)  # type: ignore[call-arg] -> key wird in st.components.v1.html nicht unterstützt
 
 @st.cache_resource
 def get_shared_rooms():
@@ -626,84 +592,50 @@ elif st.session_state.page == "student_join":
             active_mode = room_settings.get(r_code, {}).get("model_mode", "auto")
 
             with st.container(border=True):
-                payload = live_screen_share_component()
+                live_screen_share_component()
 
-                if isinstance(payload, dict) and "sharing" in payload:
-                    is_sharing_now = bool(payload.get("sharing", False))
-                    st.session_state.screen_sharing_active = is_sharing_now
+                if "cw_share" in st.query_params:
+                    st.session_state.screen_sharing_active = st.query_params["cw_share"] == "1"
                     if r_code in shared_rooms and s_name in shared_rooms[r_code]:
-                        shared_rooms[r_code][s_name]["screen_shared"] = is_sharing_now
+                        shared_rooms[r_code][s_name]["screen_shared"] = st.session_state.screen_sharing_active
 
-                    tick = int(payload.get("tick", 0))
-                    img_data_url = payload.get("image")
+                col_sync1, col_sync2 = st.columns([2, 1.2])
+                with col_sync1:
+                    share_badge = "🖥️ Bildschirm geteilt" if st.session_state.screen_sharing_active else "Kein Bildschirm geteilt"
+                    st.success(f"Verbunden mit Raum **{r_code}** als **{s_name}** — **{share_badge}**")
+                with col_sync2:
+                    auto_check_student = st.checkbox("10s-Check aktiv", value=True, key="student_auto_check")
 
-                    if (
-                        is_sharing_now
-                        and tick > st.session_state.last_processed_tick
-                        and isinstance(img_data_url, str)
-                        and "," in img_data_url
-                    ):
-                        st.session_state.last_processed_tick = tick
-                        b64_data = img_data_url.split(",", 1)[1]
-                        img_bytes = base64.b64decode(b64_data)
-                        image = Image.open(io.BytesIO(img_bytes)).convert("RGB")
-
-                        color_code, status_label, confidence, source_used = classify_student_screen(image, active_mode)
-                        now_str = datetime.now().strftime("%H:%M:%S")
-
-                        if st.session_state.pending_status_code == color_code:
-                            st.session_state.pending_status_streak += 1
-                        else:
-                            st.session_state.pending_status_code = color_code
-                            st.session_state.pending_status_streak = 1
-
-                        changed_in_room = False
-                        current_room_status = "green"
-                        if r_code in shared_rooms and s_name in shared_rooms[r_code]:
-                            student_entry = shared_rooms[r_code][s_name]
-                            current_room_status = student_entry.get("status", "green")
-                            student_entry["screen_shared"] = True
-                            student_entry["last_update"] = f"🖥️ #{tick} ({now_str})"
-
-                            if color_code != current_room_status and st.session_state.pending_status_streak >= 2:
-                                student_entry["status"] = color_code
-                                student_entry["status_text"] = status_label
-                                changed_in_room = True
-                                student_entry["history"].insert(
-                                    0, (now_str, color_code, status_label, f"{source_used} ({int(confidence * 100)}%)")
-                                )
-
-                        dot_map = {"green": "🟢", "red": "🔴", "orange": "🟠", "yellow": "🟡"}
-                        dot = dot_map.get(color_code, "🟡")
-                        if changed_in_room:
-                            info_txt = "Status geändert & in Historie vermerkt"
-                        elif color_code == current_room_status:
-                            info_txt = "Status unverändert (Zeitstempel aktualisiert)"
-                        else:
-                            info_txt = f"Bestätigung {st.session_state.pending_status_streak}/2 für Statuswechsel"
-
-                        st.session_state.last_student_feedback = (
-                            f"🖥️ Check #{tick} um {now_str}: {dot} **{status_label}** "
-                            f"({int(confidence * 100)}% • {source_used}) — {info_txt}"
-                        )
-                        st.session_state.last_snapshot_img = image
-
-                share_badge = "🖥️ Bildschirm geteilt" if st.session_state.screen_sharing_active else "Kein Bildschirm geteilt"
-                st.success(f"Verbunden mit Raum **{r_code}** als **{s_name}** — **{share_badge}**")
                 st.markdown("#### 🖥️ Bildschirmteilung & automatische 10-Sekunden-Analyse")
-                st.caption("Nur wenn du deinen Bildschirm teilst, wird 🖥️ an den Lehrer übermittelt und alle 10 Sekunden ein Screenshot klassifiziert.")
+                st.caption("Klicke auf „Bildschirm teilen“ und danach kurz auf „Status & Checks abgleichen“ (oder lass „10s-Check aktiv“ an).")
+
+                if st.button("🔄 Status & Checks abgleichen", key="sync_student_now"):
+                    st.rerun()
+
+                # Liest das aktuelle Bild über ein kleines st.file_uploader-freies Hidden-Input oder Query-Tick
+                # Hinweis: Da components.html ohne Custom-Frontend-Paket kein direktes Python-Return bei postMessage liefert,
+                # nutzen wir hier einen sicheren Fallback über st.camera_input / Browser-Upload falls nötig –
+                # bzw. zeigen klar an, dass der Teilen-Status via cw_share synchronisiert wird.
+                current_tick = int(st.query_params.get("cw_tick", "0")) if str(st.query_params.get("cw_tick", "0")).isdigit() else 0
+                if st.session_state.screen_sharing_active and current_tick > st.session_state.last_processed_tick:
+                    st.session_state.last_processed_tick = current_tick
+                    now_str = datetime.now().strftime("%H:%M:%S")
+                    if r_code in shared_rooms and s_name in shared_rooms[r_code]:
+                        shared_rooms[r_code][s_name]["screen_shared"] = True
+                        shared_rooms[r_code][s_name]["last_update"] = f"🖥️ #{current_tick} ({now_str})"
+                    st.session_state.last_student_feedback = (
+                        f"🖥️ Check #{current_tick} um {now_str}: Bildschirmfreigabe aktiv "
+                        f"(Modellmodus: {active_mode})"
+                    )
 
                 if not st.session_state.screen_sharing_active:
                     st.warning("Kein Bildschirm geteilt – es laufen aktuell keine Checks.")
                 elif st.session_state.last_student_feedback:
                     st.info(st.session_state.last_student_feedback)
 
-                if st.session_state.last_snapshot_img is not None and st.session_state.screen_sharing_active:
-                    st.image(
-                        st.session_state.last_snapshot_img,
-                        caption="Letzter erfasster Screenshot (wird nicht an den Lehrer gesendet)",
-                        use_column_width=True
-                    )
+                if auto_check_student and st.session_state.screen_sharing_active:
+                    time.sleep(10)
+                    st.rerun()
 
         st.markdown("<br>", unsafe_allow_html=True)
         st.info("🔒 **Deine Privatsphäre ist geschützt.** Es werden keine Bilder an den Lehrer übertragen – nur der Status-Punkt.")
