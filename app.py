@@ -264,8 +264,6 @@ def live_screen_share_component():
       <div id="shareStatus" style="margin-top: 10px; font-size: 14px; color: #2D3748;">
         Kein Bildschirm geteilt – es werden keine Checks gesendet.
       </div>
-      <video id="screenVideo" autoplay playsinline muted style="display:none;"></video>
-      <canvas id="frameCanvas" style="display:none;"></canvas>
     </div>
 
     <script>
@@ -273,10 +271,23 @@ def live_screen_share_component():
       const startBtn = document.getElementById("startShareBtn");
       const stopBtn = document.getElementById("stopShareBtn");
       const statusEl = document.getElementById("shareStatus");
-      const videoEl = document.getElementById("screenVideo");
-      const canvasEl = document.getElementById("frameCanvas");
+
+      const parentDoc = window.parent.document;
 
       if (!window.parent.__cwLiveShare) {
+        const vid = parentDoc.createElement("video");
+        vid.id = "cwPersistentScreenVideo";
+        vid.autoplay = true;
+        vid.playsInline = true;
+        vid.muted = true;
+        vid.style.display = "none";
+        parentDoc.body.appendChild(vid);
+
+        const cvs = parentDoc.createElement("canvas");
+        cvs.id = "cwPersistentFrameCanvas";
+        cvs.style.display = "none";
+        parentDoc.body.appendChild(cvs);
+
         window.parent.__cwLiveShare = {
           stream: null,
           timer: null,
@@ -284,13 +295,12 @@ def live_screen_share_component():
           active: false,
           latestImage: null,
           capturedAt: null,
-          videoRef: null,
-          canvasRef: null
+          videoRef: vid,
+          canvasRef: cvs
         };
       }
+
       const state = window.parent.__cwLiveShare;
-      state.videoRef = videoEl;
-      state.canvasRef = canvasEl;
 
       function syncQueryState(activeFlag, tickVal) {
         try {
@@ -302,13 +312,17 @@ def live_screen_share_component():
       }
 
       function syncUiFromState() {
-        if (state.active && state.stream) {
+        const isLiveTrack = state.stream && state.stream.getVideoTracks().some(t => t.readyState === "live");
+        if (state.active && isLiveTrack) {
           startBtn.style.display = "none";
           stopBtn.style.display = "inline-block";
-          videoEl.srcObject = state.stream;
-          videoEl.play().catch(() => {});
-          statusEl.textContent = "🖥️ Bildschirm geteilt – Screenshot #" + state.tick + " bereit (alle 30 Sek.)";
+          if (state.videoRef && state.videoRef.srcObject !== state.stream) {
+            state.videoRef.srcObject = state.stream;
+            state.videoRef.play().catch(() => {});
+          }
+          statusEl.textContent = "🖥️ Bildschirm geteilt – Screenshot #" + state.tick + " (alle 30 Sek.)";
         } else {
+          state.active = false;
           startBtn.style.display = "inline-block";
           stopBtn.style.display = "none";
           statusEl.textContent = "Kein Bildschirm geteilt – es werden keine Checks gesendet.";
@@ -319,10 +333,13 @@ def live_screen_share_component():
         const s = window.parent.__cwLiveShare;
         if (!s || !s.active || !s.stream) return;
         const tracks = s.stream.getVideoTracks();
-        if (!tracks || tracks.length === 0 || tracks[0].readyState !== "live") return;
+        if (!tracks || tracks.length === 0 || tracks[0].readyState !== "live") {
+          stopSharing();
+          return;
+        }
 
-        const vid = s.videoRef || videoEl;
-        const cvs = s.canvasRef || canvasEl;
+        const vid = s.videoRef;
+        const cvs = s.canvasRef;
         if (!vid || !cvs || vid.readyState < 2) return;
 
         const w = vid.videoWidth;
@@ -362,7 +379,9 @@ def live_screen_share_component():
           state.stream.getTracks().forEach(t => t.stop());
           state.stream = null;
         }
-        videoEl.srcObject = null;
+        if (state.videoRef) {
+          state.videoRef.srcObject = null;
+        }
         syncUiFromState();
         syncQueryState(false, state.tick);
       }
@@ -393,8 +412,10 @@ def live_screen_share_component():
             track.addEventListener("ended", stopSharing);
           }
 
-          videoEl.srcObject = mediaStream;
-          await videoEl.play();
+          if (state.videoRef) {
+            state.videoRef.srcObject = mediaStream;
+            await state.videoRef.play();
+          }
 
           syncUiFromState();
           statusEl.textContent = "🖥️ Bildschirm geteilt – nächster Screenshot in 30 Sek.";
