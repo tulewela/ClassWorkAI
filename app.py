@@ -269,6 +269,7 @@ def live_screen_share_component():
     </div>
 
     <script>
+      const INTERVAL_MS = 30000;
       const startBtn = document.getElementById("startShareBtn");
       const stopBtn = document.getElementById("stopShareBtn");
       const statusEl = document.getElementById("shareStatus");
@@ -306,7 +307,7 @@ def live_screen_share_component():
           stopBtn.style.display = "inline-block";
           videoEl.srcObject = state.stream;
           videoEl.play().catch(() => {});
-          statusEl.textContent = "🖥️ Bildschirm geteilt – Screenshot #" + state.tick + " bereit (alle 10 Sek.)";
+          statusEl.textContent = "🖥️ Bildschirm geteilt – Screenshot #" + state.tick + " bereit (alle 30 Sek.)";
         } else {
           startBtn.style.display = "inline-block";
           stopBtn.style.display = "none";
@@ -340,16 +341,14 @@ def live_screen_share_component():
         s.tick += 1;
         s.capturedAt = Date.now();
 
-        statusEl.textContent = "🖥️ Bildschirm geteilt – Screenshot #" + s.tick + " erfasst (alle 10 Sek.)";
+        statusEl.textContent = "🖥️ Bildschirm geteilt – Screenshot #" + s.tick + " erfasst (alle 30 Sek.)";
         syncQueryState(true, s.tick);
       }
 
       function ensureGlobalTimer() {
-        if (state.timer) {
-          clearInterval(state.timer);
-          state.timer = null;
+        if (!state.timer) {
+          state.timer = setInterval(captureSingleFrame, INTERVAL_MS);
         }
-        state.timer = setInterval(captureSingleFrame, 10000);
       }
 
       function stopSharing() {
@@ -369,7 +368,7 @@ def live_screen_share_component():
       }
 
       startBtn.addEventListener("click", async () => {
-        const confirmed = window.confirm("Möchtest du deinen Bildschirm jetzt wirklich teilen? Nur bei aktiver Freigabe wird alle 10 Sekunden ein Screenshot analysiert.");
+        const confirmed = window.confirm("Möchtest du deinen Bildschirm jetzt wirklich teilen? Nur bei aktiver Freigabe wird alle 30 Sekunden ein Screenshot analysiert.");
         if (!confirmed) {
           statusEl.textContent = "Freigabe abgebrochen – es werden keine Checks gesendet.";
           return;
@@ -398,7 +397,7 @@ def live_screen_share_component():
           await videoEl.play();
 
           syncUiFromState();
-          statusEl.textContent = "🖥️ Bildschirm geteilt – erster Screenshot in 10 Sek.";
+          statusEl.textContent = "🖥️ Bildschirm geteilt – nächster Screenshot in 30 Sek.";
           syncQueryState(true, state.tick);
           ensureGlobalTimer();
         } catch (err) {
@@ -409,7 +408,7 @@ def live_screen_share_component():
 
       stopBtn.addEventListener("click", stopSharing);
       syncUiFromState();
-      if (state.active && state.stream && !state.timer) {
+      if (state.active && state.stream) {
         ensureGlobalTimer();
       }
     </script>
@@ -691,14 +690,14 @@ elif st.session_state.page == "student_join":
                 share_badge = "🖥️ Bildschirm geteilt" if st.session_state.screen_sharing_active else "Kein Bildschirm geteilt"
                 st.success(f"Verbunden mit Raum **{r_code}** als **{s_name}** — **{share_badge}**")
                 st.markdown("#### 🖥️ Bildschirmteilung & Status-Abgleich")
-                st.caption("Klicke auf „Status abgleichen“, um den aktuellen Teilen-Status und neue Screenshots zu übernehmen.")
+                st.caption("Es wird alle 30 Sekunden ein Screenshot erfasst. Klicke auf „Status abgleichen“, um den aktuellen Stand zu übernehmen.")
 
                 col_b1, col_b2 = st.columns([1.4, 1.6])
                 with col_b1:
                     if st.button("🔄 Status abgleichen", key="sync_student_now"):
                         st.rerun()
                 with col_b2:
-                    auto_poll_10s = st.checkbox("Auto-Check alle 10s", value=False, key="auto_poll_10s")
+                    auto_poll_30s = st.checkbox("Auto-Check alle 30s", value=False, key="auto_poll_30s")
 
                 current_tick = int(st.query_params.get("cw_tick", "0")) if str(st.query_params.get("cw_tick", "0")).isdigit() else 0
                 if st.session_state.screen_sharing_active and current_tick > st.session_state.last_processed_tick:
@@ -720,7 +719,7 @@ elif st.session_state.page == "student_join":
 
             with st.container(border=True):
                 st.markdown("#### 📎 Bild-Upload mit automatischer KI-Klassifizierung")
-                st.caption("Wähle eine Bilddatei aus – oder lass Screenshots aus dem geteilten Bildschirm automatisch in den Upload einspeisen.")
+                st.caption("Wähle eine Bilddatei aus – oder lass Screenshots aus dem geteilten Bildschirm alle 30 Sekunden automatisch in den Upload einspeisen.")
 
                 uploaded_img_file = st.file_uploader(
                     "Bilddatei hochladen (PNG, JPG, JPEG, WEBP)",
@@ -761,8 +760,8 @@ elif st.session_state.page == "student_join":
                         use_column_width=True
                     )
 
-            if auto_poll_10s and st.session_state.screen_sharing_active:
-                time.sleep(10)
+            if auto_poll_30s and st.session_state.screen_sharing_active:
+                time.sleep(30)
                 st.rerun()
 
         st.markdown("<br>", unsafe_allow_html=True)
