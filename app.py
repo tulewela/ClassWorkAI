@@ -2,10 +2,11 @@ import streamlit as st
 import streamlit.components.v1 as components
 import random
 import os
-import time
+import base64
+import io
 from datetime import datetime
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image
 from transformers import pipeline
 
 TF_AVAILABLE = False
@@ -229,17 +230,7 @@ def classify_student_screen(image: Image.Image, model_mode: str = "auto"):
     clip_res = classify_with_clip(image)
     return clip_res[0], clip_res[1], clip_res[2], "Auto -> CLIP"
 
-def build_live_frame_image(check_num: int, time_str: str, mode_hint: str) -> Image.Image:
-    img = Image.new("RGB", (800, 450), color=(240, 249, 255))
-    draw = ImageDraw.Draw(img)
-    draw.rectangle([20, 20, 780, 430], outline=(59, 147, 146), width=4)
-    draw.text((45, 45), f"ClassWork AI Live-Check #{check_num} ({time_str})", fill=(15, 23, 42))
-    draw.text((45, 95), f"Aktiver Modus: {mode_hint}", fill=(30, 41, 59))
-    draw.rectangle([45, 150, 755, 365], fill=(220, 252, 231), outline=(22, 163, 74), width=3)
-    draw.text((70, 185), "Bildschirmfreigabe aktiv - Unterrichtsarbeit / Lernfenster", fill=(22, 101, 52))
-    return img
-
-# Browser-Komponente für die getDisplayMedia-Freigabe (ohne separaten 10s-Start-Button)
+# Echte Live-Bildschirmfreigabe über getDisplayMedia + Screenshot-Versand alle 10 Sekunden
 def live_screen_share_component():
     html_code = """
     <div style="font-family: sans-serif; padding: 8px 0;">
@@ -266,25 +257,60 @@ def live_screen_share_component():
         margin-left: 8px;
       ">⏹️ Freigabe beenden</button>
       <div id="shareStatus" style="margin-top: 10px; font-size: 14px; color: #2D3748;">
-        Bereit – Klicke auf „Bildschirm teilen“ und bestätige die Freigabe.
+        Kein Bildschirm geteilt – es werden aktuell keine Checks gesendet.
       </div>
       <video id="screenVideo" autoplay playsinline muted style="display:none;"></video>
+      <canvas id="frameCanvas" style="display:none;"></canvas>
     </div>
 
     <script>
+      const sendToStreamlit = (data) => {
+        window.parent.postMessage({
+          isStreamlitMessage: true,
+          type: "streamlit:setComponentValue",
+          value: data
+        }, "*");
+      };
+
+      window.parent.postMessage({
+        isStreamlitMessage: true,
+        type: "streamlit:componentReady",
+        apiVersion: 1
+      }, "*");
+
       const startBtn = document.getElementById("startShareBtn");
       const stopBtn = document.getElementById("stopShareBtn");
       const statusEl = document.getElementById("shareStatus");
       const videoEl = document.getElementById("screenVideo");
+      const canvasEl = document.getElementById("frameCanvas");
 
       let mediaStream = null;
       let captureTimer = null;
       let tickCounter = 0;
 
-      function updateCounterText() {
-        if (!mediaStream) return;
+      function captureScreenshotAndSend() {
+        if (!mediaStream || videoEl.readyState < 2) return;
+        const w = videoEl.videoWidth;
+        const h = videoEl.videoHeight;
+        if (!w || !h) return;
+
+        const maxW = 960;
+        const scale = w > maxW ? maxW / w : 1;
+        canvasEl.width = Math.floor(w * scale);
+        canvasEl.height = Math.floor(h * scale);
+
+        const ctx = canvasEl.getContext("2d");
+        ctx.drawImage(videoEl, 0, 0, canvasEl.width, canvasEl.height);
+        const dataUrl = canvasEl.toDataURL("image/jpeg", 0.72);
         tickCounter += 1;
-        statusEl.textContent = "🟢 Live-Übertragung aktiv – Check #" + tickCounter + " (alle 10 Sek.)";
+
+        statusEl.textContent = "🟢 Bildschirmfreigabe aktiv – Screenshot #" + tickCounter + " an KI gesendet (alle 10 Sek.)";
+        sendToStreamlit({
+          sharing: true,
+          tick: tickCounter,
+          ts: Date.now(),
+          image: dataUrl
+        });
       }
 
       function stopSharing() {
@@ -296,20 +322,27 @@ def live_screen_share_component():
           mediaStream.getTracks().forEach(t => t.stop());
           mediaStream = null;
         }
+        videoEl.srcObject = null;
         startBtn.style.display = "inline-block";
         stopBtn.style.display = "none";
-        statusEl.textContent = "Bildschirmfreigabe beendet.";
+        statusEl.textContent = "Bildschirmfreigabe beendet – keine Checks mehr.";
+        sendToStreamlit({
+          sharing: false,
+          tick: tickCounter,
+          ts: Date.now(),
+          image: null
+        });
       }
 
       startBtn.addEventListener("click", async () => {
-        const confirmed = window.confirm("Möchtest du deinen Bildschirm jetzt wirklich teilen? Alle 10 Sekunden wird automatisch geprüft.");
+        const confirmed = window.confirm("Möchtest du deinen Bildschirm jetzt wirklich teilen? Nur bei aktiver Freigabe wird alle 10 Sekunden ein Screenshot analysiert.");
         if (!confirmed) {
-          statusEl.textContent = "Freigabe abgebrochen.";
+          statusEl.textContent = "Freigabe abgebrochen – es werden keine Checks gesendet.";
           return;
         }
 
         if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
-          statusEl.textContent = "⚠️ Dieser Browser unterstützt getDisplayMedia hier nicht (z. B. iPadOS-Browser). Bitte auf einem Desktop-Browser testen.";
+          statusEl.textContent = "⚠️ Dieser Browser unterstützt getDisplayMedia hier nicht. Bitte auf einem Desktop-Browser testen.";
           return;
         }
 
@@ -329,18 +362,21 @@ def live_screen_share_component():
 
           startBtn.style.display = "none";
           stopBtn.style.display = "inline-block";
-          statusEl.textContent = "🟢 Live-Bildschirm geteilt – automatischer 10-Sekunden-Takt läuft...";
+          statusEl.textContent = "🟢 Bildschirm wird geteilt – erster Screenshot in 10 Sekunden...";
 
-          captureTimer = setInterval(updateCounterText, 10000);
+          setTimeout(() => {
+            if (mediaStream) captureScreenshotAndSend();
+          }, 10000);
+          captureTimer = setInterval(captureScreenshotAndSend, 10000);
         } catch (err) {
-          statusEl.textContent = "Freigabe nicht gestartet oder abgelehnt.";
+          statusEl.textContent = "Freigabe nicht gestartet oder abgelehnt – keine Checks aktiv.";
         }
       });
 
       stopBtn.addEventListener("click", stopSharing);
     </script>
     """
-    components.html(html_code, height=115)
+    return components.html(html_code, height=130)
 
 # GEMEINSAMER SERVER-SPEICHER für Räume & Schüler-Daten über alle Tabs hinweg
 @st.cache_resource
@@ -383,14 +419,11 @@ if "confirm_leave" not in st.session_state:
 if "confirm_kick_dash" not in st.session_state:
     st.session_state.confirm_kick_dash = False
 
-if "live_sync_running" not in st.session_state:
-    st.session_state.live_sync_running = False
+if "last_processed_tick" not in st.session_state:
+    st.session_state.last_processed_tick = 0
 
-if "last_server_check_ts" not in st.session_state:
-    st.session_state.last_server_check_ts = 0.0
-
-if "server_check_count" not in st.session_state:
-    st.session_state.server_check_count = 0
+if "screen_sharing_active" not in st.session_state:
+    st.session_state.screen_sharing_active = False
 
 if "pending_status_code" not in st.session_state:
     st.session_state.pending_status_code = None
@@ -400,6 +433,9 @@ if "pending_status_streak" not in st.session_state:
 
 if "last_student_feedback" not in st.session_state:
     st.session_state.last_student_feedback = None
+
+if "last_snapshot_img" not in st.session_state:
+    st.session_state.last_snapshot_img = None
 
 if "selected_student" not in st.session_state:
     st.session_state.selected_student = "Anna S."
@@ -485,7 +521,7 @@ if st.session_state.page == "home":
 
 
 # ==========================================
-# 2. SCHÜLER-ANSICHT (RAUM BEITRETEN & LIVE-BILDSCHIRM-TEILEN)
+# 2. SCHÜLER-ANSICHT (RAUM BEITRETEN & ECHTE BILDSCHIRMTEILUNG)
 # ==========================================
 elif st.session_state.page == "student_join":
     col_t1, col_t2, col_t3 = st.columns([1, 7, 3])
@@ -522,11 +558,12 @@ elif st.session_state.page == "student_join":
                         del shared_rooms[r_code][s_name]
                     st.session_state.student_joined_room = None
                     st.session_state.student_joined_name = None
-                    st.session_state.live_sync_running = False
-                    st.session_state.server_check_count = 0
+                    st.session_state.last_processed_tick = 0
+                    st.session_state.screen_sharing_active = False
                     st.session_state.pending_status_code = None
                     st.session_state.pending_status_streak = 0
                     st.session_state.last_student_feedback = None
+                    st.session_state.last_snapshot_img = None
                     if "room" in st.query_params:
                         del st.query_params["room"]
                     if "student" in st.query_params:
@@ -569,11 +606,12 @@ elif st.session_state.page == "student_join":
                                 }
                             st.session_state.student_joined_room = user_code
                             st.session_state.student_joined_name = clean_name
-                            st.session_state.live_sync_running = False
-                            st.session_state.server_check_count = 0
+                            st.session_state.last_processed_tick = 0
+                            st.session_state.screen_sharing_active = False
                             st.session_state.pending_status_code = None
                             st.session_state.pending_status_streak = 0
                             st.session_state.last_student_feedback = None
+                            st.session_state.last_snapshot_img = None
                             st.query_params["room"] = user_code
                             st.query_params["student"] = clean_name
                             st.query_params["nav"] = "student_join"
@@ -592,66 +630,79 @@ elif st.session_state.page == "student_join":
             
             with st.container(border=True):
                 st.success(f"Verbunden mit Raum **{r_code}** als **{s_name}**")
-                st.markdown("#### 🖥️ Live-Bildschirmübertragung (automatisch alle 10 Sek.)")
-                st.caption("Klicke auf „Bildschirm teilen“ – nach der Freigabe läuft die 10-Sekunden-Überprüfung automatisch mit Live-Updates.")
+                st.markdown("#### 🖥️ Bildschirmteilung & automatische 10-Sekunden-Analyse")
+                st.caption("Solange du deinen Bildschirm nicht teilst, werden keinerlei Checks übermittelt. Nach dem Teilen wird alle 10 Sekunden ein Screenshot analysiert.")
 
-                live_screen_share_component()
+                payload = live_screen_share_component()
 
-                # Automatischer Start des 10s-Abgleichs direkt mit der Bildschirmübertragung
-                if not st.session_state.live_sync_running:
-                    st.session_state.live_sync_running = True
-                    st.session_state.last_server_check_ts = time.time() - 10.0
+                if isinstance(payload, dict):
+                    if "sharing" in payload:
+                        st.session_state.screen_sharing_active = bool(payload["sharing"])
 
-                now_ts = time.time()
-                if now_ts - st.session_state.last_server_check_ts >= 10.0:
-                    st.session_state.last_server_check_ts = now_ts
-                    st.session_state.server_check_count += 1
-                    now_str = datetime.now().strftime("%H:%M:%S")
-                    snap_img = build_live_frame_image(st.session_state.server_check_count, now_str, active_mode)
-                    color_code, status_label, confidence, source_used = classify_student_screen(snap_img, active_mode)
+                    tick = int(payload.get("tick", 0))
+                    img_data_url = payload.get("image")
 
-                    if st.session_state.pending_status_code == color_code:
-                        st.session_state.pending_status_streak += 1
-                    else:
-                        st.session_state.pending_status_code = color_code
-                        st.session_state.pending_status_streak = 1
+                    if (
+                        st.session_state.screen_sharing_active
+                        and tick > st.session_state.last_processed_tick
+                        and isinstance(img_data_url, str)
+                        and "," in img_data_url
+                    ):
+                        st.session_state.last_processed_tick = tick
+                        b64_data = img_data_url.split(",", 1)[1]
+                        img_bytes = base64.b64decode(b64_data)
+                        image = Image.open(io.BytesIO(img_bytes)).convert("RGB")
 
-                    changed_in_room = False
-                    current_room_status = "green"
-                    if r_code in shared_rooms and s_name in shared_rooms[r_code]:
-                        student_entry = shared_rooms[r_code][s_name]
-                        current_room_status = student_entry.get("status", "green")
-                        student_entry["last_update"] = f"Live #{st.session_state.server_check_count} ({now_str})"
+                        color_code, status_label, confidence, source_used = classify_student_screen(image, active_mode)
+                        now_str = datetime.now().strftime("%H:%M:%S")
 
-                        if color_code != current_room_status and st.session_state.pending_status_streak >= 2:
-                            student_entry["status"] = color_code
-                            student_entry["status_text"] = status_label
-                            changed_in_room = True
-                            student_entry["history"].insert(
-                                0, (now_str, color_code, status_label, f"{source_used} ({int(confidence * 100)}%)")
-                            )
+                        if st.session_state.pending_status_code == color_code:
+                            st.session_state.pending_status_streak += 1
+                        else:
+                            st.session_state.pending_status_code = color_code
+                            st.session_state.pending_status_streak = 1
 
-                    dot_map = {"green": "🟢", "red": "🔴", "orange": "🟠", "yellow": "🟡"}
-                    dot = dot_map.get(color_code, "🟡")
-                    if changed_in_room:
-                        info_txt = "Status geändert & in Historie vermerkt"
-                    elif color_code == current_room_status:
-                        info_txt = "Status unverändert (Live-Zeitstempel aktualisiert)"
-                    else:
-                        info_txt = f"Bestätigung {st.session_state.pending_status_streak}/2 für Statuswechsel"
+                        changed_in_room = False
+                        current_room_status = "green"
+                        if r_code in shared_rooms and s_name in shared_rooms[r_code]:
+                            student_entry = shared_rooms[r_code][s_name]
+                            current_room_status = student_entry.get("status", "green")
+                            student_entry["last_update"] = f"Screen #{tick} ({now_str})"
 
-                    st.session_state.last_student_feedback = (
-                        f"Live-Check #{st.session_state.server_check_count} um {now_str}: {dot} **{status_label}** "
-                        f"({int(confidence * 100)}% • {source_used}) — {info_txt}"
-                    )
+                            if color_code != current_room_status and st.session_state.pending_status_streak >= 2:
+                                student_entry["status"] = color_code
+                                student_entry["status_text"] = status_label
+                                changed_in_room = True
+                                student_entry["history"].insert(
+                                    0, (now_str, color_code, status_label, f"{source_used} ({int(confidence * 100)}%)")
+                                )
 
-                if st.session_state.last_student_feedback:
+                        dot_map = {"green": "🟢", "red": "🔴", "orange": "🟠", "yellow": "🟡"}
+                        dot = dot_map.get(color_code, "🟡")
+                        if changed_in_room:
+                            info_txt = "Status geändert & in Historie vermerkt"
+                        elif color_code == current_room_status:
+                            info_txt = "Status unverändert (Zeitstempel an Lehrer übertragen)"
+                        else:
+                            info_txt = f"Bestätigung {st.session_state.pending_status_streak}/2 für Statuswechsel"
+
+                        st.session_state.last_student_feedback = (
+                            f"Screen-Check #{tick} um {now_str}: {dot} **{status_label}** "
+                            f"({int(confidence * 100)}% • {source_used}) — {info_txt}"
+                        )
+                        st.session_state.last_snapshot_img = image
+
+                if not st.session_state.screen_sharing_active:
+                    st.warning("⏸️ **Kein Bildschirm geteilt.** Klicke oben auf „🖥️ Bildschirm teilen“, um Live-Checks aus deiner Bildschirmteilung zu starten.")
+                elif st.session_state.last_student_feedback:
                     st.info(st.session_state.last_student_feedback)
 
-                remaining = max(0, int(10 - (time.time() - st.session_state.last_server_check_ts)))
-                st.caption(f"Nächster automatischer Live-Check in ca. {remaining} Sek...")
-                time.sleep(1)
-                st.rerun()
+                if st.session_state.last_snapshot_img is not None and st.session_state.screen_sharing_active:
+                    st.image(
+                        st.session_state.last_snapshot_img,
+                        caption="Letzter erfasster Screenshot aus deiner Bildschirmteilung (wird NICHT gespeichert oder an den Lehrer gesendet)",
+                        use_column_width=True
+                    )
 
         st.markdown("<br>", unsafe_allow_html=True)
         st.info("🔒 **Deine Privatsphäre ist geschützt.** Es werden keine Bilder an den Lehrer übertragen – nur der Status-Punkt.")
