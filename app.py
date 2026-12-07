@@ -3,6 +3,7 @@ import streamlit.components.v1 as components
 import random
 import os
 import time
+import base64
 import io
 from datetime import datetime
 import numpy as np
@@ -215,7 +216,8 @@ def apply_classification_to_room(
     status_label: str,
     confidence: float,
     source_used: str,
-    tag_prefix: str = "📎 Upload"
+    tag_prefix: str = "📎 Upload",
+    screen_shared_flag: bool | None = None
 ):
     now_str = datetime.now().strftime("%H:%M:%S")
     dot_map = {"green": "🟢", "red": "🔴", "orange": "🟠", "yellow": "🟡"}
@@ -226,6 +228,8 @@ def apply_classification_to_room(
         student_entry = shared_rooms[r_code][s_name]
         student_entry["status"] = color_code
         student_entry["status_text"] = status_label
+        if screen_shared_flag is not None:
+            student_entry["screen_shared"] = bool(screen_shared_flag)
         student_entry["last_update"] = f"{tag_prefix} ({now_str})"
         student_entry["history"].insert(
             0, (now_str, color_code, status_label, f"{tag_prefix}: {source_used} ({pct}%)")
@@ -298,7 +302,7 @@ def live_screen_share_component():
           stopBtn.style.display = "inline-block";
           videoEl.srcObject = state.stream;
           videoEl.play().catch(() => {});
-          statusEl.textContent = "🖥️ Bildschirm geteilt – Checks #" + state.tick + " (alle 10 Sek.)";
+          statusEl.textContent = "🖥️ Bildschirm geteilt – Screenshot #" + state.tick + " bereit (alle 10 Sek.)";
         } else {
           startBtn.style.display = "inline-block";
           stopBtn.style.display = "none";
@@ -372,7 +376,7 @@ def live_screen_share_component():
           await videoEl.play();
 
           syncUiFromState();
-          statusEl.textContent = "🖥️ Bildschirm geteilt – Live-Übertragung aktiv (erster Check in 10 Sek.)";
+          statusEl.textContent = "🖥️ Bildschirm geteilt – erster Screenshot in 10 Sek. (oder sofort per Button)";
           syncQueryState(true, state.tick);
 
           if (state.timer) clearInterval(state.timer);
@@ -388,6 +392,48 @@ def live_screen_share_component():
     </script>
     """
     components.html(html_code, height=140)
+
+def render_screenshot_to_upload_bridge():
+    """
+    Kopiert den aktuell im Browser erfassten Screenshot (__cwLiveShare.latestImage)
+    als echte Bilddatei in den sichtbaren st.file_uploader-Input im Hauptdokument,
+    sodass danach exakt derselbe Datei-Upload- & Klassifizierungs-Ablauf greift.
+    """
+    html_code = """
+    <script>
+      (function() {
+        const state = window.parent.__cwLiveShare;
+        if (!state || !state.active || !state.latestImage) return;
+        if (window.parent.__cwLastInjectedTick === state.tick) return;
+
+        try {
+          const doc = window.parent.document;
+          const fileInput = doc.querySelector('input[type="file"][accept*="image"], input[type="file"]');
+          if (!fileInput) return;
+
+          const parts = state.latestImage.split(",");
+          if (parts.length < 2) return;
+          const mimeMatch = parts[0].match(/:(.*?);/);
+          const mime = mimeMatch ? mimeMatch[1] : "image/jpeg";
+          const byteStr = atob(parts[1]);
+          const ab = new ArrayBuffer(byteStr.length);
+          const ia = new Uint8Array(ab);
+          for (let i = 0; i < byteStr.length; i++) {
+            ia[i] = byteStr.charCodeAt(i);
+          }
+          const blob = new Blob([ab], { type: mime });
+          const file = new File([blob], "screenshot_" + state.tick + ".jpg", { type: mime });
+
+          const dt = new DataTransfer();
+          dt.items.add(file);
+          fileInput.files = dt.files;
+          fileInput.dispatchEvent(new Event("change", { bubbles: true }));
+          window.parent.__cwLastInjectedTick = state.tick;
+        } catch (e) {}
+      })();
+    </script>
+    """
+    components.html(html_code, height=0)
 
 @st.cache_resource
 def get_shared_rooms():
@@ -628,8 +674,12 @@ elif st.session_state.page == "student_join":
                 st.markdown("#### 🖥️ Bildschirmteilung & Status-Abgleich")
                 st.caption("Klicke auf „Status abgleichen“, um den aktuellen Teilen-Status an den Raum zu übertragen.")
 
-                if st.button("🔄 Status abgleichen", key="sync_student_now"):
-                    st.rerun()
+                col_b1, col_b2 = st.columns([1.4, 1.6])
+                with col_b1:
+                    if st.button("🔄 Status abgleichen", key="sync_student_now"):
+                        st.rerun()
+                with col_b2:
+                    auto_poll_10s = st.checkbox("Auto-Check alle 10s", value=False, key="auto_poll_10s")
 
                 current_tick = int(st.query_params.get("cw_tick", "0")) if str(st.query_params.get("cw_tick", "0")).isdigit() else 0
                 if st.session_state.screen_sharing_active and current_tick > st.session_state.last_processed_tick:
@@ -649,10 +699,10 @@ elif st.session_state.page == "student_join":
 
             st.markdown("<br>", unsafe_allow_html=True)
 
-            # Zwischenschritt: Datei hochladen -> automatisch klassifizieren -> Live-Status ans Lehrer-Dashboard
+            # Datei-Upload (manuell oder automatisch aus dem geteilten Bildschirm über die Bridge)
             with st.container(border=True):
                 st.markdown("#### 📎 Bild-Upload mit automatischer KI-Klassifizierung")
-                st.caption("Wähle einen Screenshot oder ein Bild aus – es wird sofort klassifiziert und live an das Lehrer-Dashboard übermittelt.")
+                st.caption("Wähle eine Bilddatei aus – oder lass Screenshots aus dem geteilten Bildschirm automatisch in den Upload einspeisen.")
 
                 uploaded_img_file = st.file_uploader(
                     "Bilddatei hochladen (PNG, JPG, JPEG, WEBP)",
@@ -660,14 +710,18 @@ elif st.session_state.page == "student_join":
                     key="student_screen_upload"
                 )
 
+                if st.session_state.screen_sharing_active:
+                    render_screenshot_to_upload_bridge()
+
                 if uploaded_img_file is not None:
-                    file_signature = f"{uploaded_img_file.name}_{uploaded_img_file.size}"
+                    file_signature = f"{uploaded_img_file.name}_{uploaded_img_file.size}_{current_tick if uploaded_img_file.name.startswith('screenshot_') else 'manual'}"
                     pil_img = Image.open(io.BytesIO(uploaded_img_file.getvalue())).convert("RGB")
                     st.session_state.last_snapshot_img = pil_img
 
                     if st.session_state.last_uploaded_file_id != file_signature:
                         st.session_state.last_uploaded_file_id = file_signature
                         color_code, status_label, confidence, source_used = classify_student_screen(pil_img, active_mode)
+                        is_auto_shot = uploaded_img_file.name.startswith("screenshot_")
                         st.session_state.last_upload_feedback = apply_classification_to_room(
                             r_code=r_code,
                             s_name=s_name,
@@ -675,7 +729,8 @@ elif st.session_state.page == "student_join":
                             status_label=status_label,
                             confidence=confidence,
                             source_used=source_used,
-                            tag_prefix="📎 Upload"
+                            tag_prefix="🖥️ Auto-Shot" if is_auto_shot else "📎 Upload",
+                            screen_shared_flag=True if is_auto_shot else None
                         )
 
                 if st.session_state.last_upload_feedback:
@@ -687,6 +742,10 @@ elif st.session_state.page == "student_join":
                         caption="Klassifiziertes Bild",
                         use_column_width=True
                     )
+
+            if auto_poll_10s and st.session_state.screen_sharing_active:
+                time.sleep(10)
+                st.rerun()
 
         st.markdown("<br>", unsafe_allow_html=True)
         st.info("🔒 **Deine Privatsphäre ist geschützt.** Es werden keine Bilder an den Lehrer übertragen – nur der Status-Punkt.")
