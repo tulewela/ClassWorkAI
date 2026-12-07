@@ -49,6 +49,17 @@ st.markdown("""
     #MainMenu {visibility: hidden;}
     footer {visibility: hidden;}
     header {visibility: hidden;}
+
+    /* Interne JS-Trigger-Buttons optisch komplett ausblenden */
+    button[kind="secondary"]:has(div:contains("__cw_")),
+    button:has(p:contains("__cw_")) {
+        position: fixed !important;
+        left: -9999px !important;
+        opacity: 0 !important;
+        width: 1px !important;
+        height: 1px !important;
+        pointer-events: none !important;
+    }
     
     /* ECHTE GROSSE QUADRATISCHE BUTTONS FÜR DEN STARTBILDSCHIRM (HTML-basiert) */
     .home-btn-container {
@@ -230,7 +241,7 @@ def classify_student_screen(image: Image.Image, model_mode: str = "auto"):
     clip_res = classify_with_clip(image)
     return clip_res[0], clip_res[1], clip_res[2], "Auto -> CLIP"
 
-# Echte Live-Bildschirmfreigabe über getDisplayMedia + 10s-Screenshot + Trigger im Parent-DOM
+# Echte Live-Bildschirmfreigabe über getDisplayMedia + automatischer 10s-Screenshot-Versand
 def live_screen_share_component():
     html_code = """
     <div style="font-family: sans-serif; padding: 8px 0;">
@@ -279,7 +290,7 @@ def live_screen_share_component():
           const doc = window.parent.document;
           const buttons = doc.querySelectorAll("button");
           for (const b of buttons) {
-            if (b.innerText && b.innerText.includes(btnText)) {
+            if (b.innerText && b.innerText.trim() === btnText) {
               b.click();
               return true;
             }
@@ -678,26 +689,24 @@ elif st.session_state.page == "student_join":
 
                 live_screen_share_component()
 
-                # Trigger-Buttons für den Browser-Bridge-Aufruf (werden per JS geklickt)
-                t_col1, t_col2, t_col3 = st.columns(3)
-                with t_col1:
-                    if st.button("__cw_share_on__", key="cw_btn_share_on"):
-                        st.session_state.screen_sharing_active = True
-                        if r_code in shared_rooms and s_name in shared_rooms[r_code]:
-                            shared_rooms[r_code][s_name]["screen_shared"] = True
-                        st.session_state.bridge_nonce += 1
-                        st.rerun()
-                with t_col2:
-                    if st.button("__cw_share_off__", key="cw_btn_share_off"):
-                        st.session_state.screen_sharing_active = False
-                        if r_code in shared_rooms and s_name in shared_rooms[r_code]:
-                            shared_rooms[r_code][s_name]["screen_shared"] = False
-                        st.session_state.bridge_nonce += 1
-                        st.rerun()
-                with t_col3:
-                    if st.button("__cw_process_frame__", key="cw_btn_process"):
-                        st.session_state.bridge_nonce += 1
-                        st.rerun()
+                # Automatische Trigger-Buttons (werden per JS ausgelöst und per CSS versteckt)
+                if st.button("__cw_share_on__", key="cw_btn_share_on"):
+                    st.session_state.screen_sharing_active = True
+                    if r_code in shared_rooms and s_name in shared_rooms[r_code]:
+                        shared_rooms[r_code][s_name]["screen_shared"] = True
+                    st.session_state.bridge_nonce += 1
+                    st.rerun()
+
+                if st.button("__cw_share_off__", key="cw_btn_share_off"):
+                    st.session_state.screen_sharing_active = False
+                    if r_code in shared_rooms and s_name in shared_rooms[r_code]:
+                        shared_rooms[r_code][s_name]["screen_shared"] = False
+                    st.session_state.bridge_nonce += 1
+                    st.rerun()
+
+                if st.button("__cw_process_frame__", key="cw_btn_process"):
+                    st.session_state.bridge_nonce += 1
+                    st.rerun()
 
                 bridge_payload = frame_reader_component(st.session_state.bridge_nonce)
 
