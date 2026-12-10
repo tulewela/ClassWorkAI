@@ -3,10 +3,19 @@ import streamlit.components.v1 as components
 import random
 import os
 import io
-from datetime import datetime
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 import numpy as np
 from PIL import Image
 from transformers import pipeline
+
+BERLIN_TZ = ZoneInfo("Europe/Berlin")
+
+def now_berlin() -> datetime:
+    try:
+        return datetime.now(BERLIN_TZ)
+    except Exception:
+        return datetime.utcnow() + timedelta(hours=1)
 
 TF_AVAILABLE = False
 tf_load_model = None
@@ -170,6 +179,54 @@ def _build_patched_depthwise_conv2d():
 
     return PatchedDepthwiseConv2D
 
+def _sanitize_multi_tensor_inputs(inputs):
+    if isinstance(inputs, (list, tuple)):
+        if len(inputs) == 1:
+            return inputs[0]
+        if len(inputs) > 1:
+            return inputs[0]
+    return inputs
+
+def _load_h5_with_compat_patches(model_path: str, custom_objs: dict | None):
+    if keras_base_module is None:
+        return tf_load_model(model_path, compile=False, custom_objects=custom_objs)
+
+    seq_cls = getattr(keras_base_module, "Sequential", None) or getattr(
+        getattr(keras_base_module, "layers", None), "Sequential", None
+    )
+    func_cls = getattr(keras_base_module, "Functional", None) or getattr(
+        getattr(keras_base_module, "models", None), "Functional", None
+    )
+
+    orig_seq_call = seq_cls.call if seq_cls is not None and hasattr(seq_cls, "call") else None
+    orig_func_call = func_cls.call if func_cls is not None and hasattr(func_cls, "call") else None
+
+    def wrapped_seq_call(self, inputs, *args, **kwargs):
+        try:
+            return orig_seq_call(self, inputs, *args, **kwargs)
+        except Exception:
+            sanitized = _sanitize_multi_tensor_inputs(inputs)
+            return orig_seq_call(self, sanitized, *args, **kwargs)
+
+    def wrapped_func_call(self, inputs, *args, **kwargs):
+        try:
+            return orig_func_call(self, inputs, *args, **kwargs)
+        except Exception:
+            sanitized = _sanitize_multi_tensor_inputs(inputs)
+            return orig_func_call(self, sanitized, *args, **kwargs)
+
+    try:
+        if orig_seq_call is not None:
+            seq_cls.call = wrapped_seq_call
+        if orig_func_call is not None:
+            func_cls.call = wrapped_func_call
+        return tf_load_model(model_path, compile=False, custom_objects=custom_objs)
+    finally:
+        if orig_seq_call is not None:
+            seq_cls.call = orig_seq_call
+        if orig_func_call is not None:
+            func_cls.call = orig_func_call
+
 @st.cache_resource
 def load_custom_tm_model(model_path="keras_model.h5", labels_path="labels.txt"):
     if not TF_AVAILABLE or tf_load_model is None:
@@ -181,7 +238,7 @@ def load_custom_tm_model(model_path="keras_model.h5", labels_path="labels.txt"):
     try:
         patched_dw = _build_patched_depthwise_conv2d()
         custom_objs = {"DepthwiseConv2D": patched_dw} if patched_dw is not None else None
-        model = tf_load_model(model_path, compile=False, custom_objects=custom_objs)
+        model = _load_h5_with_compat_patches(model_path, custom_objs)
     except Exception as e:
         return None, [], f"Ladefehler: {type(e).__name__}: {e}"
     try:
@@ -280,7 +337,7 @@ def apply_classification_to_room(
     tag_prefix: str = "📎 Upload",
     screen_shared_flag: bool | None = None
 ):
-    now_str = datetime.now().strftime("%H:%M:%S")
+    now_str = now_berlin().strftime("%H:%M:%S")
     dot_map = {"green": "🟢", "red": "🔴", "orange": "🟠", "yellow": "🟡"}
     dot = dot_map.get(color_code, "🟡")
     pct = int(confidence * 100)
@@ -626,7 +683,7 @@ if "student" in query_params and "room" in query_params:
             "screen_shared": False,
             "last_update": "Wieder verbunden",
             "history": [
-                (datetime.now().strftime("%H:%M:%S"), "green", "Unterrichtsrelevant", "Sitzung wiederhergestellt")
+                (now_berlin().strftime("%H:%M:%S"), "green", "Unterrichtsrelevant", "Sitzung wiederhergestellt")
             ]
         }
 else:
@@ -752,7 +809,7 @@ elif st.session_state.page == "student_join":
                     if user_code in shared_rooms:
                         if clean_name:
                             ensure_room_exists(user_code)
-                            now_str = datetime.now().strftime("%H:%M:%S")
+                            now_str = now_berlin().strftime("%H:%M:%S")
                             if clean_name not in shared_rooms[user_code]:
                                 shared_rooms[user_code][clean_name] = {
                                     "status": "green",
@@ -821,7 +878,7 @@ elif st.session_state.page == "student_join":
                         st.session_state.last_uploaded_file_id = file_signature
                         color_code, status_label, confidence, source_used = classify_student_screen(pil_img, active_mode)
                         is_auto_shot = uploaded_img_file.name.startswith("screenshot_")
-                        now_str = datetime.now().strftime("%H:%M:%S")
+                        now_str = now_berlin().strftime("%H:%M:%S")
                         if is_auto_shot:
                             st.session_state.screen_sharing_active = True
                             st.session_state.last_student_feedback = f"🖥️ Bildschirmfreigabe aktiv – {uploaded_img_file.name} ({now_str})"
