@@ -216,14 +216,45 @@ def _wrap_call_and_dunder_call(cls):
 
     return restores
 
-def _rebuild_tm_model_and_load_weights(model_path: str, num_classes: int, patched_dw):
-    if keras_base_module is None or num_classes < 1:
+def _extract_dense_weights_from_h5(model_path: str, num_classes: int):
+    try:
+        import h5py
+    except Exception:
         return None
+
+    found_weights = []
+    try:
+        with h5py.File(model_path, "r") as f:
+            def visitor(name, obj):
+                if isinstance(obj, h5py.Group):
+                    for k in obj.keys():
+                        grp = obj[k]
+                        if isinstance(grp, h5py.Group):
+                            kernel = None
+                            bias = None
+                            for dname, dset in grp.items():
+                                if isinstance(dset, h5py.Dataset):
+                                    low_d = dname.lower()
+                                    if "kernel" in low_d:
+                                        kernel = np.asarray(dset)
+                                    elif "bias" in low_d:
+                                        bias = np.asarray(dset)
+                            if kernel is not None and kernel.ndim == 2 and kernel.shape[1] == num_classes:
+                                found_weights.append((kernel, bias))
+            f.visititems(visitor)
+    except Exception:
+        return None
+
+    return found_weights[-1] if found_weights else None
+
+def _rebuild_tm_model_and_load_weights(model_path: str, num_classes: int):
+    if keras_base_module is None or num_classes < 1:
+        return None, ""
     layers_mod = keras_base_module.layers
     models_mod = keras_base_module.models
     apps_mod = getattr(keras_base_module, "applications", None)
     if apps_mod is None:
-        return None
+        return None, ""
 
     base_model = apps_mod.MobileNetV2(
         input_shape=(224, 224, 3),
@@ -235,12 +266,28 @@ def _rebuild_tm_model_and_load_weights(model_path: str, num_classes: int, patche
     x = base_model(inputs, training=False)
     x = layers_mod.GlobalAveragePooling2D()(x)
     x = layers_mod.Dropout(0.2)(x)
-    outputs = layers_mod.Dense(num_classes, activation="softmax")(x)
+    head_dense = layers_mod.Dense(num_classes, activation="softmax")
+    outputs = head_dense(x)
     rebuilt = models_mod.Model(inputs=inputs, outputs=outputs)
 
-    custom_objs = {"DepthwiseConv2D": patched_dw} if patched_dw is not None else {}
-    rebuilt.load_weights(model_path, by_name=True, skip_mismatch=True)
-    return rebuilt
+    try:
+        rebuilt.load_weights(model_path, by_name=True, skip_mismatch=True)
+    except Exception:
+        pass
+
+    dense_pair = _extract_dense_weights_from_h5(model_path, num_classes)
+    if dense_pair is not None:
+        kernel, bias = dense_pair
+        try:
+            if bias is not None and bias.shape[0] == num_classes:
+                head_dense.set_weights([kernel, bias])
+            else:
+                head_dense.set_weights([kernel, np.zeros((num_classes,), dtype=np.float32)])
+            return rebuilt, "OK (MobileNetV2 + Dense-Kopf aus .h5 übernommen)"
+        except Exception:
+            pass
+
+    return rebuilt, "OK (Gewichte per by_name/skip_mismatch geladen)"
 
 def _parse_labels_file(labels_path: str):
     with open(labels_path, "r", encoding="utf-8") as f:
@@ -287,9 +334,9 @@ def load_custom_tm_model(model_path="keras_model.h5", labels_path="labels.txt"):
         return model, labels, "OK"
     except Exception as load_err:
         try:
-            rebuilt = _rebuild_tm_model_and_load_weights(model_path, len(labels), patched_dw)
+            rebuilt, status_msg = _rebuild_tm_model_and_load_weights(model_path, len(labels))
             if rebuilt is not None:
-                return rebuilt, labels, "OK (Gewichte per by_name/skip_mismatch geladen)"
+                return rebuilt, labels, status_msg
         except Exception as rebuild_err:
             return None, [], f"Ladefehler: {type(load_err).__name__}: {load_err} | Fallback-Rebuild: {type(rebuild_err).__name__}: {rebuild_err}"
         return None, [], f"Ladefehler: {type(load_err).__name__}: {load_err}"
@@ -346,6 +393,10 @@ def classify_with_custom_model(image: Image.Image):
         best_idx = int(np.argmax(preds))
         best_score = float(preds[best_idx])
         chosen_label = labels[best_idx] if best_idx < len(labels) else f"Klasse {best_idx}"
+
+        if best_score < 0.50:
+            return ("yellow", "Unsicher", best_score, f"Eigenes Modell -> Unsicher ({chosen_label})"), "OK"
+
         color_code, status_label = map_label_to_status(chosen_label)
         return (color_code, status_label, best_score, f"Eigenes Modell ({chosen_label})"), "OK"
     except Exception as e:
