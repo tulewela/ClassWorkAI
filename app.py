@@ -216,9 +216,60 @@ def _wrap_call_and_dunder_call(cls):
 
     return restores
 
-def _load_h5_with_compat_patches(model_path: str, custom_objs: dict | None):
-    if keras_base_module is None:
-        return tf_load_model(model_path, compile=False, custom_objects=custom_objs)
+def _rebuild_tm_model_and_load_weights(model_path: str, num_classes: int, patched_dw):
+    if keras_base_module is None or num_classes < 1:
+        return None
+    layers_mod = keras_base_module.layers
+    models_mod = keras_base_module.models
+    apps_mod = getattr(keras_base_module, "applications", None)
+    if apps_mod is None:
+        return None
+
+    base_model = apps_mod.MobileNetV2(
+        input_shape=(224, 224, 3),
+        alpha=1.0,
+        include_top=False,
+        weights=None
+    )
+    inputs = layers_mod.Input(shape=(224, 224, 3))
+    x = base_model(inputs, training=False)
+    x = layers_mod.GlobalAveragePooling2D()(x)
+    x = layers_mod.Dropout(0.2)(x)
+    outputs = layers_mod.Dense(num_classes, activation="softmax")(x)
+    rebuilt = models_mod.Model(inputs=inputs, outputs=outputs)
+
+    custom_objs = {"DepthwiseConv2D": patched_dw} if patched_dw is not None else {}
+    rebuilt.load_weights(model_path, by_name=True, skip_mismatch=True)
+    return rebuilt
+
+def _parse_labels_file(labels_path: str):
+    with open(labels_path, "r", encoding="utf-8") as f:
+        raw_lines = [line.strip() for line in f.readlines() if line.strip()]
+    labels = []
+    for line in raw_lines:
+        parts = line.split(" ", 1)
+        if len(parts) == 2 and parts[0].isdigit():
+            labels.append(parts[1].strip())
+        else:
+            labels.append(line)
+    return labels
+
+@st.cache_resource
+def load_custom_tm_model(model_path="keras_model.h5", labels_path="labels.txt"):
+    if not TF_AVAILABLE or tf_load_model is None:
+        return None, [], "TensorFlow/tf_keras nicht installiert"
+    if not os.path.exists(model_path):
+        return None, [], f"{model_path} nicht im Arbeitsverzeichnis ({os.getcwd()}) gefunden"
+    if not os.path.exists(labels_path):
+        return None, [], f"{labels_path} nicht im Arbeitsverzeichnis ({os.getcwd()}) gefunden"
+
+    try:
+        labels = _parse_labels_file(labels_path)
+    except Exception as e:
+        return None, [], f"Labels-Fehler: {e}"
+
+    patched_dw = _build_patched_depthwise_conv2d()
+    custom_objs = {"DepthwiseConv2D": patched_dw} if patched_dw is not None else None
 
     seq_cls = getattr(keras_base_module, "Sequential", None) or getattr(
         getattr(keras_base_module, "layers", None), "Sequential", None
@@ -232,38 +283,19 @@ def _load_h5_with_compat_patches(model_path: str, custom_objs: dict | None):
     restores.extend(_wrap_call_and_dunder_call(func_cls))
 
     try:
-        return tf_load_model(model_path, compile=False, custom_objects=custom_objs)
+        model = tf_load_model(model_path, compile=False, custom_objects=custom_objs)
+        return model, labels, "OK"
+    except Exception as load_err:
+        try:
+            rebuilt = _rebuild_tm_model_and_load_weights(model_path, len(labels), patched_dw)
+            if rebuilt is not None:
+                return rebuilt, labels, "OK (Gewichte per by_name/skip_mismatch geladen)"
+        except Exception as rebuild_err:
+            return None, [], f"Ladefehler: {type(load_err).__name__}: {load_err} | Fallback-Rebuild: {type(rebuild_err).__name__}: {rebuild_err}"
+        return None, [], f"Ladefehler: {type(load_err).__name__}: {load_err}"
     finally:
         for cls, method_name, orig in restores:
             setattr(cls, method_name, orig)
-
-@st.cache_resource
-def load_custom_tm_model(model_path="keras_model.h5", labels_path="labels.txt"):
-    if not TF_AVAILABLE or tf_load_model is None:
-        return None, [], "TensorFlow/tf_keras nicht installiert"
-    if not os.path.exists(model_path):
-        return None, [], f"{model_path} nicht im Arbeitsverzeichnis ({os.getcwd()}) gefunden"
-    if not os.path.exists(labels_path):
-        return None, [], f"{labels_path} nicht im Arbeitsverzeichnis ({os.getcwd()}) gefunden"
-    try:
-        patched_dw = _build_patched_depthwise_conv2d()
-        custom_objs = {"DepthwiseConv2D": patched_dw} if patched_dw is not None else None
-        model = _load_h5_with_compat_patches(model_path, custom_objs)
-    except Exception as e:
-        return None, [], f"Ladefehler: {type(e).__name__}: {e}"
-    try:
-        with open(labels_path, "r", encoding="utf-8") as f:
-            raw_lines = [line.strip() for line in f.readlines() if line.strip()]
-        labels = []
-        for line in raw_lines:
-            parts = line.split(" ", 1)
-            if len(parts) == 2 and parts[0].isdigit():
-                labels.append(parts[1].strip())
-            else:
-                labels.append(line)
-        return model, labels, "OK"
-    except Exception as e:
-        return None, [], f"Labels-Fehler: {e}"
 
 def map_label_to_status(raw_label: str):
     low = raw_label.lower()
