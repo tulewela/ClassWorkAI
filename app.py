@@ -259,7 +259,6 @@ def live_screen_share_component():
         font-size: 16px;
         font-weight: 700;
         cursor: pointer;
-        margin-left: 8px;
       ">⏹️ Freigabe beenden</button>
       <div id="shareStatus" style="margin-top: 10px; font-size: 14px; color: #2D3748;">
         Kein Bildschirm geteilt – es werden keine Checks gesendet.
@@ -267,171 +266,176 @@ def live_screen_share_component():
     </div>
 
     <script>
-      const INTERVAL_MS = 30000;
-      const startBtn = document.getElementById("startShareBtn");
-      const stopBtn = document.getElementById("stopShareBtn");
-      const statusEl = document.getElementById("shareStatus");
+      (function() {
+        const INTERVAL_MS = 30000;
+        const startBtn = document.getElementById("startShareBtn");
+        const stopBtn = document.getElementById("stopShareBtn");
+        const statusEl = document.getElementById("shareStatus");
+        const parentDoc = window.parent.document;
 
-      const parentDoc = window.parent.document;
+        if (!window.parent.__cwLiveShare) {
+          const vid = parentDoc.createElement("video");
+          vid.id = "cwPersistentScreenVideo";
+          vid.autoplay = true;
+          vid.playsInline = true;
+          vid.muted = true;
+          vid.style.display = "none";
+          parentDoc.body.appendChild(vid);
 
-      if (!window.parent.__cwLiveShare) {
-        const vid = parentDoc.createElement("video");
-        vid.id = "cwPersistentScreenVideo";
-        vid.autoplay = true;
-        vid.playsInline = true;
-        vid.muted = true;
-        vid.style.display = "none";
-        parentDoc.body.appendChild(vid);
+          const cvs = parentDoc.createElement("canvas");
+          cvs.id = "cwPersistentFrameCanvas";
+          cvs.style.display = "none";
+          parentDoc.body.appendChild(cvs);
 
-        const cvs = parentDoc.createElement("canvas");
-        cvs.id = "cwPersistentFrameCanvas";
-        cvs.style.display = "none";
-        parentDoc.body.appendChild(cvs);
+          window.parent.__cwLiveShare = {
+            stream: null,
+            timer: null,
+            tick: 0,
+            active: false,
+            latestImage: null,
+            capturedAt: null,
+            videoRef: vid,
+            canvasRef: cvs
+          };
+        }
 
-        window.parent.__cwLiveShare = {
-          stream: null,
-          timer: null,
-          tick: 0,
-          active: false,
-          latestImage: null,
-          capturedAt: null,
-          videoRef: vid,
-          canvasRef: cvs
-        };
-      }
+        const state = window.parent.__cwLiveShare;
 
-      const state = window.parent.__cwLiveShare;
+        function syncQueryState(activeFlag, tickVal) {
+          try {
+            const url = new URL(window.parent.location.href);
+            url.searchParams.set("cw_share", activeFlag ? "1" : "0");
+            url.searchParams.set("cw_tick", String(tickVal));
+            window.parent.history.replaceState({}, "", url.toString());
+          } catch (e) {}
+        }
 
-      function syncQueryState(activeFlag, tickVal) {
-        try {
-          const url = new URL(window.parent.location.href);
-          url.searchParams.set("cw_share", activeFlag ? "1" : "0");
-          url.searchParams.set("cw_tick", String(tickVal));
-          window.parent.history.replaceState({}, "", url.toString());
-        } catch (e) {}
-      }
+        function hasLiveVideoTrack(s) {
+          if (!s || !s.stream) return false;
+          const tracks = s.stream.getVideoTracks();
+          return Array.isArray(tracks) && tracks.some(t => t.readyState === "live");
+        }
 
-      function syncUiFromState() {
-        const isLiveTrack = state.stream && state.stream.getVideoTracks().some(t => t.readyState === "live");
-        if (state.active && isLiveTrack) {
-          startBtn.style.display = "none";
-          stopBtn.style.display = "inline-block";
-          if (state.videoRef && state.videoRef.srcObject !== state.stream) {
-            state.videoRef.srcObject = state.stream;
-            state.videoRef.play().catch(() => {});
+        function syncUiFromState() {
+          const activeNow = Boolean(state.active && hasLiveVideoTrack(state));
+          if (activeNow) {
+            startBtn.style.setProperty("display", "none", "important");
+            stopBtn.style.setProperty("display", "inline-block", "important");
+            statusEl.textContent = "🖥️ Bildschirm geteilt – Screenshot #" + state.tick + " (alle 30 Sek.)";
+          } else {
+            state.active = false;
+            startBtn.style.setProperty("display", "inline-block", "important");
+            stopBtn.style.setProperty("display", "none", "important");
+            statusEl.textContent = "Kein Bildschirm geteilt – es werden keine Checks gesendet.";
           }
-          statusEl.textContent = "🖥️ Bildschirm geteilt – Screenshot #" + state.tick + " (alle 30 Sek.)";
-        } else {
-          state.active = false;
-          startBtn.style.display = "inline-block";
-          stopBtn.style.display = "none";
-          statusEl.textContent = "Kein Bildschirm geteilt – es werden keine Checks gesendet.";
-        }
-      }
-
-      function captureSingleFrame() {
-        const s = window.parent.__cwLiveShare;
-        if (!s || !s.active || !s.stream) return;
-        const tracks = s.stream.getVideoTracks();
-        if (!tracks || tracks.length === 0 || tracks[0].readyState !== "live") {
-          stopSharing();
-          return;
         }
 
-        const vid = s.videoRef;
-        const cvs = s.canvasRef;
-        if (!vid || !cvs || vid.readyState < 2) return;
-
-        const w = vid.videoWidth;
-        const h = vid.videoHeight;
-        if (!w || !h) return;
-
-        const maxW = 800;
-        const scale = w > maxW ? maxW / w : 1;
-        cvs.width = Math.floor(w * scale);
-        cvs.height = Math.floor(h * scale);
-
-        const ctx = cvs.getContext("2d");
-        ctx.drawImage(vid, 0, 0, cvs.width, cvs.height);
-
-        s.latestImage = cvs.toDataURL("image/jpeg", 0.68);
-        s.tick += 1;
-        s.capturedAt = Date.now();
-
-        statusEl.textContent = "🖥️ Bildschirm geteilt – Screenshot #" + s.tick + " erfasst (alle 30 Sek.)";
-        syncQueryState(true, s.tick);
-      }
-
-      function ensureGlobalTimer() {
-        if (!state.timer) {
-          state.timer = setInterval(captureSingleFrame, INTERVAL_MS);
-        }
-      }
-
-      function stopSharing() {
-        state.active = false;
-        state.latestImage = null;
-        if (state.timer) {
-          clearInterval(state.timer);
-          state.timer = null;
-        }
-        if (state.stream) {
-          state.stream.getTracks().forEach(t => t.stop());
-          state.stream = null;
-        }
-        if (state.videoRef) {
-          state.videoRef.srcObject = null;
-        }
-        syncUiFromState();
-        syncQueryState(false, state.tick);
-      }
-
-      startBtn.addEventListener("click", async () => {
-        const confirmed = window.confirm("Möchtest du deinen Bildschirm jetzt wirklich teilen? Nur bei aktiver Freigabe wird alle 30 Sekunden ein Screenshot analysiert.");
-        if (!confirmed) {
-          statusEl.textContent = "Freigabe abgebrochen – es werden keine Checks gesendet.";
-          return;
-        }
-
-        if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
-          statusEl.textContent = "⚠️ Dieser Browser unterstützt getDisplayMedia hier nicht.";
-          return;
-        }
-
-        try {
-          const mediaStream = await navigator.mediaDevices.getDisplayMedia({
-            video: { frameRate: 5 },
-            audio: false
-          });
-
-          state.stream = mediaStream;
-          state.active = true;
-
-          const [track] = mediaStream.getVideoTracks();
-          if (track) {
-            track.addEventListener("ended", stopSharing);
+        function captureSingleFrame() {
+          const s = window.parent.__cwLiveShare;
+          if (!s || !s.active || !hasLiveVideoTrack(s)) {
+            if (s && s.active) {
+              stopSharing();
+            }
+            return;
           }
 
-          if (state.videoRef) {
-            state.videoRef.srcObject = mediaStream;
-            await state.videoRef.play();
-          }
+          const vid = s.videoRef;
+          const cvs = s.canvasRef;
+          if (!vid || !cvs || vid.readyState < 2) return;
 
+          const w = vid.videoWidth;
+          const h = vid.videoHeight;
+          if (!w || !h) return;
+
+          const maxW = 800;
+          const scale = w > maxW ? maxW / w : 1;
+          cvs.width = Math.floor(w * scale);
+          cvs.height = Math.floor(h * scale);
+
+          const ctx = cvs.getContext("2d");
+          ctx.drawImage(vid, 0, 0, cvs.width, cvs.height);
+
+          s.latestImage = cvs.toDataURL("image/jpeg", 0.68);
+          s.tick += 1;
+          s.capturedAt = Date.now();
+
+          syncQueryState(true, s.tick);
           syncUiFromState();
-          statusEl.textContent = "🖥️ Bildschirm geteilt – nächster Screenshot in 30 Sek.";
-          syncQueryState(true, state.tick);
-          ensureGlobalTimer();
-        } catch (err) {
-          statusEl.textContent = "Freigabe nicht gestartet oder abgelehnt – keine Checks aktiv.";
+        }
+
+        function ensureGlobalTimer() {
+          if (!state.timer) {
+            state.timer = setInterval(captureSingleFrame, INTERVAL_MS);
+          }
+        }
+
+        function stopSharing() {
+          state.active = false;
+          state.latestImage = null;
+          if (state.timer) {
+            clearInterval(state.timer);
+            state.timer = null;
+          }
+          if (state.stream) {
+            state.stream.getTracks().forEach(t => {
+              try { t.stop(); } catch (e) {}
+            });
+            state.stream = null;
+          }
+          if (state.videoRef) {
+            state.videoRef.srcObject = null;
+          }
+          syncUiFromState();
           syncQueryState(false, state.tick);
         }
-      });
 
-      stopBtn.addEventListener("click", stopSharing);
-      syncUiFromState();
-      if (state.active && state.stream) {
-        ensureGlobalTimer();
-      }
+        startBtn.addEventListener("click", async () => {
+          const confirmed = window.confirm("Möchtest du deinen Bildschirm jetzt wirklich teilen? Nur bei aktiver Freigabe wird alle 30 Sekunden ein Screenshot analysiert.");
+          if (!confirmed) {
+            statusEl.textContent = "Freigabe abgebrochen – es werden keine Checks gesendet.";
+            return;
+          }
+
+          if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+            statusEl.textContent = "⚠️ Dieser Browser unterstützt getDisplayMedia hier nicht.";
+            return;
+          }
+
+          try {
+            const mediaStream = await navigator.mediaDevices.getDisplayMedia({
+              video: { frameRate: 5 },
+              audio: false
+            });
+
+            state.stream = mediaStream;
+            state.active = true;
+            syncQueryState(true, state.tick);
+            syncUiFromState();
+
+            const [track] = mediaStream.getVideoTracks();
+            if (track) {
+              track.addEventListener("ended", stopSharing);
+            }
+
+            if (state.videoRef) {
+              state.videoRef.srcObject = mediaStream;
+              state.videoRef.play().catch(() => {});
+            }
+
+            ensureGlobalTimer();
+          } catch (err) {
+            statusEl.textContent = "Freigabe nicht gestartet oder abgelehnt – keine Checks aktiv.";
+            syncQueryState(false, state.tick);
+            syncUiFromState();
+          }
+        });
+
+        stopBtn.addEventListener("click", stopSharing);
+        syncUiFromState();
+        if (state.active && hasLiveVideoTrack(state)) {
+          ensureGlobalTimer();
+        }
+      })();
     </script>
     """
     components.html(html_code, height=140)
@@ -710,15 +714,15 @@ elif st.session_state.page == "student_join":
 
                 share_badge = "🖥️ Bildschirm geteilt" if st.session_state.screen_sharing_active else "Kein Bildschirm geteilt"
                 st.success(f"Verbunden mit Raum **{r_code}** als **{s_name}** — **{share_badge}**")
-                st.markdown("#### 🖥️ Bildschirmteilung & Status-Abgleich")
-                st.caption("Es wird alle 30 Sekunden ein Screenshot erfasst. Klicke auf „Status abgleichen“, um den aktuellen Stand zu übernehmen.")
+                st.markdown("#### 🖥️ Automatische 30-Sekunden-Überprüfung")
+                st.caption("Bei aktiver Bildschirmfreigabe wird alle 30 Sekunden automatisch ein Screenshot erfasst, hochgeladen, klassifiziert und an den Raum gesendet.")
 
-                col_b1, col_b2 = st.columns([1.4, 1.6])
+                col_b1, col_b2 = st.columns([1.3, 1.7])
                 with col_b1:
-                    if st.button("🔄 Status abgleichen", key="sync_student_now"):
+                    if st.button("🔄 Jetzt abgleichen", key="sync_student_now"):
                         st.rerun()
                 with col_b2:
-                    auto_poll_30s = st.checkbox("Auto-Check alle 30s", value=False, key="auto_poll_30s")
+                    auto_poll_30s = st.checkbox("Auto-Check alle 30s aktiv", value=True, key="auto_poll_30s")
 
                 current_tick = int(st.query_params.get("cw_tick", "0")) if str(st.query_params.get("cw_tick", "0")).isdigit() else 0
                 if st.session_state.screen_sharing_active and current_tick > st.session_state.last_processed_tick:
@@ -728,19 +732,19 @@ elif st.session_state.page == "student_join":
                         shared_rooms[r_code][s_name]["screen_shared"] = True
                         shared_rooms[r_code][s_name]["last_update"] = f"🖥️ #{current_tick} ({now_str})"
                     st.session_state.last_student_feedback = (
-                        f"🖥️ Bildschirmfreigabe aktiv (#{current_tick} • {now_str})"
+                        f"🖥️ Bildschirmfreigabe aktiv – Screenshot #{current_tick} ({now_str})"
                     )
 
                 if not st.session_state.screen_sharing_active:
-                    st.warning("Kein Bildschirm geteilt.")
+                    st.warning("Kein Bildschirm geteilt – es werden keine automatischen Screenshots gesendet.")
                 elif st.session_state.last_student_feedback:
                     st.info(st.session_state.last_student_feedback)
 
             st.markdown("<br>", unsafe_allow_html=True)
 
             with st.container(border=True):
-                st.markdown("#### 📎 Bild-Upload mit automatischer KI-Klassifizierung")
-                st.caption("Wähle eine Bilddatei aus – oder lass Screenshots aus dem geteilten Bildschirm alle 30 Sekunden automatisch in den Upload einspeisen.")
+                st.markdown("#### 📎 Screenshot-Upload & KI-Auswertung")
+                st.caption("Screenshots aus dem geteilten Bildschirm werden alle 30 Sekunden automatisch hier eingespeist und klassifiziert (zusätzlich ist manueller Upload möglich).")
 
                 uploaded_img_file = st.file_uploader(
                     "Bilddatei hochladen (PNG, JPG, JPEG, WEBP)",
@@ -767,17 +771,17 @@ elif st.session_state.page == "student_join":
                             status_label=status_label,
                             confidence=confidence,
                             source_used=source_used,
-                            tag_prefix="🖥️ Auto-Shot" if is_auto_shot else "📎 Upload",
+                            tag_prefix="🖥️ Auto-Check" if is_auto_shot else "📎 Upload",
                             screen_shared_flag=True if is_auto_shot else None
                         )
 
                 if st.session_state.last_upload_feedback:
-                    st.success(f"Klassifiziert & live gesendet: {st.session_state.last_upload_feedback}")
+                    st.success(f"Aktuelle Statusmeldung: {st.session_state.last_upload_feedback}")
 
                 if st.session_state.last_snapshot_img is not None:
                     st.image(
                         st.session_state.last_snapshot_img,
-                        caption="Klassifiziertes Bild",
+                        caption="Zuletzt analysierter Screenshot",
                         use_column_width=True
                     )
 
