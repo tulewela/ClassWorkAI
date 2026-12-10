@@ -70,7 +70,7 @@ st.markdown("""
         height: 280px !important;
         font-size: 28px !important;
         font-weight: 800 !important;
-        border: 4px solid #3B9392 !important;
+        border: 2px solid #3B9392 !important;
         box-shadow: 0 15px 35px rgba(122, 196, 195, 0.4) !important;
         display: flex;
         align-items: center;
@@ -94,7 +94,7 @@ st.markdown("""
     div.stButton > button:active {
         background-color: #FFFFFF !important;
         color: #1A202C !important;
-        border: 2px solid #1A202C !important;
+        border: 1px solid #1A202C !important;
         border-radius: 14px !important;
         font-weight: 600 !important;
     }
@@ -103,7 +103,7 @@ st.markdown("""
     .stTextInput input,
     input[type="text"] {
         border-radius: 16px !important;
-        border: 2px solid #1A202C !important;
+        border: 1px solid #1A202C !important;
         padding: 16px !important;
         font-size: 16px !important;
         background-color: #FFFFFF !important;
@@ -121,7 +121,7 @@ st.markdown("""
         -webkit-text-fill-color: #1A202C !important;
     }
     [data-baseweb="select"] > div {
-        border: 2px solid #1A202C !important;
+        border: 1px solid #1A202C !important;
         border-radius: 14px !important;
     }
     [data-baseweb="popover"],
@@ -180,12 +180,41 @@ def _build_patched_depthwise_conv2d():
     return PatchedDepthwiseConv2D
 
 def _sanitize_multi_tensor_inputs(inputs):
-    if isinstance(inputs, (list, tuple)):
-        if len(inputs) == 1:
-            return inputs[0]
-        if len(inputs) > 1:
-            return inputs[0]
+    if isinstance(inputs, (list, tuple)) and len(inputs) >= 1:
+        return inputs[0]
     return inputs
+
+def _wrap_call_and_dunder_call(cls):
+    if cls is None:
+        return []
+    restores = []
+
+    for method_name in ("__call__", "call"):
+        orig = getattr(cls, method_name, None)
+        if callable(orig):
+            def make_wrapper(orig_fn):
+                def wrapped(self, *args, **kwargs):
+                    try:
+                        return orig_fn(self, *args, **kwargs)
+                    except Exception:
+                        new_args = list(args)
+                        new_kwargs = dict(kwargs)
+                        changed = False
+                        if new_args and isinstance(new_args[0], (list, tuple)) and len(new_args[0]) >= 1:
+                            new_args[0] = _sanitize_multi_tensor_inputs(new_args[0])
+                            changed = True
+                        elif "inputs" in new_kwargs and isinstance(new_kwargs["inputs"], (list, tuple)) and len(new_kwargs["inputs"]) >= 1:
+                            new_kwargs["inputs"] = _sanitize_multi_tensor_inputs(new_kwargs["inputs"])
+                            changed = True
+                        if changed:
+                            return orig_fn(self, *new_args, **new_kwargs)
+                        raise
+                return wrapped
+
+            setattr(cls, method_name, make_wrapper(orig))
+            restores.append((cls, method_name, orig))
+
+    return restores
 
 def _load_h5_with_compat_patches(model_path: str, custom_objs: dict | None):
     if keras_base_module is None:
@@ -198,34 +227,15 @@ def _load_h5_with_compat_patches(model_path: str, custom_objs: dict | None):
         getattr(keras_base_module, "models", None), "Functional", None
     )
 
-    orig_seq_call = seq_cls.call if seq_cls is not None and hasattr(seq_cls, "call") else None
-    orig_func_call = func_cls.call if func_cls is not None and hasattr(func_cls, "call") else None
-
-    def wrapped_seq_call(self, inputs, *args, **kwargs):
-        try:
-            return orig_seq_call(self, inputs, *args, **kwargs)
-        except Exception:
-            sanitized = _sanitize_multi_tensor_inputs(inputs)
-            return orig_seq_call(self, sanitized, *args, **kwargs)
-
-    def wrapped_func_call(self, inputs, *args, **kwargs):
-        try:
-            return orig_func_call(self, inputs, *args, **kwargs)
-        except Exception:
-            sanitized = _sanitize_multi_tensor_inputs(inputs)
-            return orig_func_call(self, sanitized, *args, **kwargs)
+    restores = []
+    restores.extend(_wrap_call_and_dunder_call(seq_cls))
+    restores.extend(_wrap_call_and_dunder_call(func_cls))
 
     try:
-        if orig_seq_call is not None:
-            seq_cls.call = wrapped_seq_call
-        if orig_func_call is not None:
-            func_cls.call = wrapped_func_call
         return tf_load_model(model_path, compile=False, custom_objects=custom_objs)
     finally:
-        if orig_seq_call is not None:
-            seq_cls.call = orig_seq_call
-        if orig_func_call is not None:
-            func_cls.call = orig_func_call
+        for cls, method_name, orig in restores:
+            setattr(cls, method_name, orig)
 
 @st.cache_resource
 def load_custom_tm_model(model_path="keras_model.h5", labels_path="labels.txt"):
@@ -361,7 +371,7 @@ def screen_capture_component():
       <button id="s1StartBtn" style="
         background-color: #7AC4C3;
         color: #FFFFFF;
-        border: 2px solid #3B9392;
+        border: 1px solid #3B9392;
         border-radius: 14px;
         padding: 12px 20px;
         font-size: 16px;
