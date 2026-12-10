@@ -10,14 +10,18 @@ from transformers import pipeline
 
 TF_AVAILABLE = False
 tf_load_model = None
+keras_base_module = None
 try:
     import tf_keras as keras_legacy
     tf_load_model = keras_legacy.models.load_model
+    keras_base_module = keras_legacy
     TF_AVAILABLE = True
 except Exception:
     try:
         from tensorflow.keras.models import load_model as _tf_load_model
+        from tensorflow import keras as _tf_keras
         tf_load_model = _tf_load_model
+        keras_base_module = _tf_keras
         TF_AVAILABLE = True
     except Exception:
         TF_AVAILABLE = False
@@ -86,12 +90,40 @@ st.markdown("""
         font-weight: 600 !important;
     }
 
-    .stTextInput input {
+    [data-testid="stTextInput"] input,
+    .stTextInput input,
+    input[type="text"] {
         border-radius: 16px !important;
-        border: 2px solid #CBD5E0 !important;
+        border: 2px solid #1A202C !important;
         padding: 16px !important;
         font-size: 16px !important;
         background-color: #FFFFFF !important;
+        color: #1A202C !important;
+        -webkit-text-fill-color: #1A202C !important;
+    }
+
+    [data-baseweb="select"],
+    [data-baseweb="select"] > div,
+    [data-baseweb="select"] span,
+    [data-baseweb="select"] svg {
+        background-color: #FFFFFF !important;
+        color: #1A202C !important;
+        fill: #1A202C !important;
+        -webkit-text-fill-color: #1A202C !important;
+    }
+    [data-baseweb="select"] > div {
+        border: 2px solid #1A202C !important;
+        border-radius: 14px !important;
+    }
+    [data-baseweb="popover"],
+    [data-baseweb="popover"] ul,
+    [data-baseweb="popover"] li {
+        background-color: #FFFFFF !important;
+        color: #1A202C !important;
+        -webkit-text-fill-color: #1A202C !important;
+    }
+    [data-baseweb="popover"] li:hover {
+        background-color: #EDF2F7 !important;
         color: #1A202C !important;
     }
 
@@ -126,6 +158,18 @@ def load_ai_classifier():
         framework="pt"
     )
 
+def _build_patched_depthwise_conv2d():
+    if keras_base_module is None:
+        return None
+    base_cls = keras_base_module.layers.DepthwiseConv2D
+
+    class PatchedDepthwiseConv2D(base_cls):
+        def __init__(self, **kwargs):
+            kwargs.pop("groups", None)
+            super().__init__(**kwargs)
+
+    return PatchedDepthwiseConv2D
+
 @st.cache_resource
 def load_custom_tm_model(model_path="keras_model.h5", labels_path="labels.txt"):
     if not TF_AVAILABLE or tf_load_model is None:
@@ -135,7 +179,9 @@ def load_custom_tm_model(model_path="keras_model.h5", labels_path="labels.txt"):
     if not os.path.exists(labels_path):
         return None, [], f"{labels_path} nicht im Arbeitsverzeichnis ({os.getcwd()}) gefunden"
     try:
-        model = tf_load_model(model_path, compile=False)
+        patched_dw = _build_patched_depthwise_conv2d()
+        custom_objs = {"DepthwiseConv2D": patched_dw} if patched_dw is not None else None
+        model = tf_load_model(model_path, compile=False, custom_objects=custom_objs)
     except Exception as e:
         return None, [], f"Ladefehler: {type(e).__name__}: {e}"
     try:
