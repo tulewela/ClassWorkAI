@@ -2,7 +2,6 @@ import streamlit as st
 import streamlit.components.v1 as components
 import random
 import os
-import time
 import io
 from datetime import datetime
 import numpy as np
@@ -296,7 +295,7 @@ def live_screen_share_component(auto_sync_enabled: bool = True):
             active: false,
             latestImage: null,
             capturedAt: null,
-            lastSyncedTick: 0,
+            lastInjectedMarker: null,
             videoRef: vid,
             canvasRef: cvs
           }};
@@ -311,12 +310,43 @@ def live_screen_share_component(auto_sync_enabled: bool = True):
           return Array.isArray(tracks) && tracks.some(t => t.readyState === "live");
         }}
 
-        function triggerSoftSync() {{
+        function injectLatestFrameAndSoftRerun(s) {{
+          if (!s || !s.active || !s.latestImage) return;
+          const marker = String(s.tick) + "_" + String(s.capturedAt || 0);
+          if (s.lastInjectedMarker === marker) return;
+
           try {{
-            const buttons = Array.from(parentDoc.querySelectorAll("button"));
-            const syncBtn = buttons.find(b => b.innerText && b.innerText.includes("Jetzt abgleichen"));
-            if (syncBtn) {{
-              syncBtn.click();
+            const fileInput = parentDoc.querySelector('input[type="file"][accept*="image"], input[type="file"]');
+            if (!fileInput) return;
+
+            const parts = s.latestImage.split(",");
+            if (parts.length < 2) return;
+            const mimeMatch = parts[0].match(/:(.*?);/);
+            const mime = mimeMatch ? mimeMatch[1] : "image/jpeg";
+            const byteStr = atob(parts[1]);
+            const ab = new ArrayBuffer(byteStr.length);
+            const ia = new Uint8Array(ab);
+            for (let i = 0; i < byteStr.length; i++) {{
+              ia[i] = byteStr.charCodeAt(i);
+            }}
+            const blob = new Blob([ab], {{ type: mime }});
+            const file = new File([blob], "screenshot_" + s.tick + "_" + (s.capturedAt || 0) + ".jpg", {{ type: mime }});
+
+            const dt = new DataTransfer();
+            dt.items.add(file);
+            fileInput.files = dt.files;
+            fileInput.dispatchEvent(new Event("input", {{ bubbles: true }}));
+            fileInput.dispatchEvent(new Event("change", {{ bubbles: true }}));
+            s.lastInjectedMarker = marker;
+
+            if (s.autoSync) {{
+              setTimeout(() => {{
+                const buttons = Array.from(parentDoc.querySelectorAll("button"));
+                const syncBtn = buttons.find(b => b.innerText && b.innerText.includes("Jetzt abgleichen"));
+                if (syncBtn) {{
+                  syncBtn.click();
+                }}
+              }}, 350);
             }}
           }} catch (e) {{}}
         }}
@@ -364,11 +394,7 @@ def live_screen_share_component(auto_sync_enabled: bool = True):
           s.capturedAt = Date.now();
 
           syncUiFromState();
-
-          if (s.autoSync && s.tick !== s.lastSyncedTick) {{
-            s.lastSyncedTick = s.tick;
-            setTimeout(triggerSoftSync, 150);
-          }}
+          injectLatestFrameAndSoftRerun(s);
         }}
 
         function ensureGlobalTimer() {{
@@ -380,7 +406,7 @@ def live_screen_share_component(auto_sync_enabled: bool = True):
         function stopSharing() {{
           state.active = false;
           state.latestImage = null;
-          state.lastSyncedTick = 0;
+          state.lastInjectedMarker = null;
           if (state.timer) {{
             clearInterval(state.timer);
             state.timer = null;
@@ -417,7 +443,6 @@ def live_screen_share_component(auto_sync_enabled: bool = True):
 
             state.stream = mediaStream;
             state.active = true;
-            state.lastSyncedTick = state.tick;
             syncUiFromState();
 
             const [track] = mediaStream.getVideoTracks();
@@ -427,11 +452,28 @@ def live_screen_share_component(auto_sync_enabled: bool = True):
 
             if (state.videoRef) {{
               state.videoRef.srcObject = mediaStream;
-              state.videoRef.play().catch(() => {{}});
+              await state.videoRef.play().catch(() => {{}});
             }}
 
             ensureGlobalTimer();
-            setTimeout(triggerSoftSync, 150);
+            setTimeout(() => {{
+              const s = window.parent.__cwLiveShare;
+              if (s && s.active && s.videoRef && s.videoRef.readyState >= 2 && s.videoRef.videoWidth > 0) {{
+                const cvs = s.canvasRef;
+                const w = s.videoRef.videoWidth;
+                const h = s.videoRef.videoHeight;
+                const maxW = 800;
+                const scale = w > maxW ? maxW / w : 1;
+                cvs.width = Math.floor(w * scale);
+                cvs.height = Math.floor(h * scale);
+                cvs.getContext("2d").drawImage(s.videoRef, 0, 0, cvs.width, cvs.height);
+                s.latestImage = cvs.toDataURL("image/jpeg", 0.68);
+                s.tick += 1;
+                s.capturedAt = Date.now();
+                syncUiFromState();
+                injectLatestFrameAndSoftRerun(s);
+              }}
+            }}, 400);
           }} catch (err) {{
             statusEl.textContent = "Freigabe nicht gestartet oder abgelehnt – keine Checks aktiv.";
             syncUiFromState();
@@ -442,49 +484,12 @@ def live_screen_share_component(auto_sync_enabled: bool = True):
         syncUiFromState();
         if (state.active && hasLiveVideoTrack(state)) {{
           ensureGlobalTimer();
+          injectLatestFrameAndSoftRerun(state);
         }}
       }})();
     </script>
     """
     components.html(html_code, height=140)
-
-def render_screenshot_to_upload_bridge():
-    html_code = """
-    <script>
-      (function() {
-        const state = window.parent.__cwLiveShare;
-        if (!state || !state.active || !state.latestImage) return;
-        const marker = String(state.tick) + "_" + String(state.capturedAt || 0);
-        if (window.parent.__cwLastInjectedMarker === marker) return;
-
-        try {
-          const doc = window.parent.document;
-          const fileInput = doc.querySelector('input[type="file"][accept*="image"], input[type="file"]');
-          if (!fileInput) return;
-
-          const parts = state.latestImage.split(",");
-          if (parts.length < 2) return;
-          const mimeMatch = parts[0].match(/:(.*?);/);
-          const mime = mimeMatch ? mimeMatch[1] : "image/jpeg";
-          const byteStr = atob(parts[1]);
-          const ab = new ArrayBuffer(byteStr.length);
-          const ia = new Uint8Array(ab);
-          for (let i = 0; i < byteStr.length; i++) {
-            ia[i] = byteStr.charCodeAt(i);
-          }
-          const blob = new Blob([ab], { type: mime });
-          const file = new File([blob], "screenshot_" + state.tick + ".jpg", { type: mime });
-
-          const dt = new DataTransfer();
-          dt.items.add(file);
-          fileInput.files = dt.files;
-          fileInput.dispatchEvent(new Event("change", { bubbles: true }));
-          window.parent.__cwLastInjectedMarker = marker;
-        } catch (e) {}
-      })();
-    </script>
-    """
-    components.html(html_code, height=0)
 
 @st.cache_resource
 def get_shared_rooms():
@@ -518,8 +523,6 @@ if "confirm_leave" not in st.session_state:
     st.session_state.confirm_leave = False
 if "confirm_kick_dash" not in st.session_state:
     st.session_state.confirm_kick_dash = False
-if "last_processed_tick" not in st.session_state:
-    st.session_state.last_processed_tick = 0
 if "last_uploaded_file_id" not in st.session_state:
     st.session_state.last_uploaded_file_id = None
 if "screen_sharing_active" not in st.session_state:
@@ -641,7 +644,6 @@ elif st.session_state.page == "student_join":
                         del shared_rooms[r_code][s_name]
                     st.session_state.student_joined_room = None
                     st.session_state.student_joined_name = None
-                    st.session_state.last_processed_tick = 0
                     st.session_state.last_uploaded_file_id = None
                     st.session_state.screen_sharing_active = False
                     st.session_state.last_student_feedback = None
@@ -690,7 +692,6 @@ elif st.session_state.page == "student_join":
                                 }
                             st.session_state.student_joined_room = user_code
                             st.session_state.student_joined_name = clean_name
-                            st.session_state.last_processed_tick = 0
                             st.session_state.last_uploaded_file_id = None
                             st.session_state.screen_sharing_active = False
                             st.session_state.last_student_feedback = None
@@ -716,18 +717,14 @@ elif st.session_state.page == "student_join":
                 auto_sync_enabled = st.checkbox("Auto-Abgleich alle 30s aktiv", value=True, key="auto_poll_30s")
                 live_screen_share_component(auto_sync_enabled=auto_sync_enabled)
 
-                if r_code in shared_rooms and s_name in shared_rooms[r_code]:
-                    shared_rooms[r_code][s_name]["screen_shared"] = st.session_state.screen_sharing_active
-
                 share_badge = "🖥️ Bildschirm geteilt" if st.session_state.screen_sharing_active else "Kein Bildschirm geteilt"
                 st.success(f"Verbunden mit Raum **{r_code}** als **{s_name}** — **{share_badge}**")
                 st.markdown("#### 🖥️ Bildschirmteilung & Status-Abgleich")
-                st.caption("Alle 30 Sekunden wird ein Screenshot erfasst und (bei aktivem Auto-Abgleich) ohne Seiten-Neuladen abgeglichen.")
+                st.caption("Alle 30 Sekunden wird ein Screenshot erfasst, hochgeladen und klassifiziert – ohne die Seite neu zu laden.")
 
                 if st.button("🔄 Jetzt abgleichen", key="sync_student_now"):
-                    st.session_state.screen_sharing_active = True
                     if r_code in shared_rooms and s_name in shared_rooms[r_code]:
-                        shared_rooms[r_code][s_name]["screen_shared"] = True
+                        shared_rooms[r_code][s_name]["screen_shared"] = st.session_state.screen_sharing_active
 
                 if not st.session_state.screen_sharing_active:
                     st.warning("Kein Bildschirm geteilt – es werden keine automatischen Screenshots gesendet.")
@@ -738,15 +735,13 @@ elif st.session_state.page == "student_join":
 
             with st.container(border=True):
                 st.markdown("#### 📎 Screenshot-Upload & KI-Auswertung")
-                st.caption("Screenshots aus dem geteilten Bildschirm werden in den Upload eingespeist und klassifiziert (zusätzlich ist manueller Upload möglich).")
+                st.caption("Screenshots aus dem geteilten Bildschirm werden alle 30 Sekunden in den Upload eingespeist und klassifiziert (zusätzlich ist manueller Upload möglich).")
 
                 uploaded_img_file = st.file_uploader(
                     "Bilddatei hochladen (PNG, JPG, JPEG, WEBP)",
                     type=["png", "jpg", "jpeg", "webp"],
                     key="student_screen_upload"
                 )
-
-                render_screenshot_to_upload_bridge()
 
                 if uploaded_img_file is not None:
                     file_signature = f"{uploaded_img_file.name}_{uploaded_img_file.size}"
@@ -757,9 +752,9 @@ elif st.session_state.page == "student_join":
                         st.session_state.last_uploaded_file_id = file_signature
                         color_code, status_label, confidence, source_used = classify_student_screen(pil_img, active_mode)
                         is_auto_shot = uploaded_img_file.name.startswith("screenshot_")
+                        now_str = datetime.now().strftime("%H:%M:%S")
                         if is_auto_shot:
                             st.session_state.screen_sharing_active = True
-                            now_str = datetime.now().strftime("%H:%M:%S")
                             st.session_state.last_student_feedback = f"🖥️ Bildschirmfreigabe aktiv – {uploaded_img_file.name} ({now_str})"
                         st.session_state.last_upload_feedback = apply_classification_to_room(
                             r_code=r_code,
@@ -945,6 +940,7 @@ elif st.session_state.page == "teacher_dashboard":
     st.markdown("<div style='text-align: center; background: #F8FAFC; padding: 12px; border-radius: 14px; font-weight: 500;'>🖥️ Bildschirm geteilt &nbsp;|&nbsp; 🟢 Unterrichtsrelevant &nbsp;|&nbsp; 🔴 Ablenkung &nbsp;|&nbsp; 🟠 Recherche &nbsp;|&nbsp; 🟡 Unsicher</div>", unsafe_allow_html=True)
 
     if auto_refresh:
+        import time
         time.sleep(5)
         st.rerun()
 
