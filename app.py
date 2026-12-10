@@ -31,12 +31,13 @@ st.set_page_config(
 
 st.markdown("""
     <style>
-    [data-testid="stAppViewContainer"], .stApp {
+    :root, html, body, [data-testid="stAppViewContainer"], .stApp {
+        color-scheme: light !important;
         background-color: #FFFFFF !important;
-        color: #2D3748 !important;
+        color: #1A202C !important;
     }
-    h1, h2, h3, h4, h5, h6, p, span:not(.room-badge), label {
-        color: #2D3748 !important;
+    h1, h2, h3, h4, h5, h6, p, span:not(.room-badge), label, div {
+        color: #1A202C !important;
     }
     #MainMenu {visibility: hidden;}
     footer {visibility: hidden;}
@@ -73,25 +74,36 @@ st.markdown("""
         transform: translateY(-3px);
         color: #FFFFFF !important;
     }
-    div.stButton > button {
-        border-radius: 14px;
-        font-weight: 600;
+
+    div.stButton > button,
+    div.stButton > button:hover,
+    div.stButton > button:focus,
+    div.stButton > button:active {
+        background-color: #FFFFFF !important;
+        color: #1A202C !important;
+        border: 2px solid #1A202C !important;
+        border-radius: 14px !important;
+        font-weight: 600 !important;
     }
+
     .stTextInput input {
         border-radius: 16px !important;
         border: 2px solid #CBD5E0 !important;
         padding: 16px !important;
         font-size: 16px !important;
-        background-color: #FAFCFF !important;
-        color: #2D3748 !important;
+        background-color: #FFFFFF !important;
+        color: #1A202C !important;
     }
+
     .room-badge {
         background-color: #7AC4C3 !important;
         color: #FFFFFF !important;
-        padding: 10px 22px;
-        border-radius: 25px;
-        font-weight: bold;
-        font-size: 18px;
+        padding: 8px 14px !important;
+        border-radius: 20px !important;
+        font-weight: bold !important;
+        font-size: 15px !important;
+        white-space: nowrap !important;
+        display: inline-block !important;
         box-shadow: 0 4px 15px rgba(122, 196, 195, 0.4);
     }
     .room-badge span {
@@ -117,23 +129,28 @@ def load_ai_classifier():
 @st.cache_resource
 def load_custom_tm_model(model_path="keras_model.h5", labels_path="labels.txt"):
     if not TF_AVAILABLE or tf_load_model is None:
-        return None, []
-    if not os.path.exists(model_path) or not os.path.exists(labels_path):
-        return None, []
+        return None, [], "TensorFlow/tf_keras nicht installiert"
+    if not os.path.exists(model_path):
+        return None, [], f"{model_path} nicht im Arbeitsverzeichnis ({os.getcwd()}) gefunden"
+    if not os.path.exists(labels_path):
+        return None, [], f"{labels_path} nicht im Arbeitsverzeichnis ({os.getcwd()}) gefunden"
     try:
         model = tf_load_model(model_path, compile=False)
-    except Exception:
-        return None, []
-    with open(labels_path, "r", encoding="utf-8") as f:
-        raw_lines = [line.strip() for line in f.readlines() if line.strip()]
-    labels = []
-    for line in raw_lines:
-        parts = line.split(" ", 1)
-        if len(parts) == 2 and parts[0].isdigit():
-            labels.append(parts[1].strip())
-        else:
-            labels.append(line)
-    return model, labels
+    except Exception as e:
+        return None, [], f"Ladefehler: {type(e).__name__}: {e}"
+    try:
+        with open(labels_path, "r", encoding="utf-8") as f:
+            raw_lines = [line.strip() for line in f.readlines() if line.strip()]
+        labels = []
+        for line in raw_lines:
+            parts = line.split(" ", 1)
+            if len(parts) == 2 and parts[0].isdigit():
+                labels.append(parts[1].strip())
+            else:
+                labels.append(line)
+        return model, labels, "OK"
+    except Exception as e:
+        return None, [], f"Labels-Fehler: {e}"
 
 def map_label_to_status(raw_label: str):
     low = raw_label.lower()
@@ -172,9 +189,9 @@ def classify_with_clip(image: Image.Image):
     return "yellow", "Unsicher", top_score, "CLIP"
 
 def classify_with_custom_model(image: Image.Image):
-    model, labels = load_custom_tm_model()
+    model, labels, err_msg = load_custom_tm_model()
     if model is None or not labels:
-        return None
+        return None, err_msg
     try:
         resized = image.resize((224, 224)).convert("RGB")
         arr = np.asarray(resized, dtype=np.float32)
@@ -185,23 +202,23 @@ def classify_with_custom_model(image: Image.Image):
         best_score = float(preds[best_idx])
         chosen_label = labels[best_idx] if best_idx < len(labels) else f"Klasse {best_idx}"
         color_code, status_label = map_label_to_status(chosen_label)
-        return color_code, status_label, best_score, f"Eigenes Modell ({chosen_label})"
-    except Exception:
-        return None
+        return (color_code, status_label, best_score, f"Eigenes Modell ({chosen_label})"), "OK"
+    except Exception as e:
+        return None, f"Predict-Fehler: {e}"
 
 def classify_student_screen(image: Image.Image, model_mode: str = "auto"):
     if model_mode == "custom":
-        custom_res = classify_with_custom_model(image)
+        custom_res, err_msg = classify_with_custom_model(image)
         if custom_res is not None:
             return custom_res
         clip_res = classify_with_clip(image)
-        return clip_res[0], clip_res[1], clip_res[2], "CLIP (Fallback - .h5 nicht ladbar)"
+        return clip_res[0], clip_res[1], clip_res[2], f"CLIP (Fallback - {err_msg})"
 
     if model_mode == "clip":
         clip_res = classify_with_clip(image)
         return clip_res[0], clip_res[1], clip_res[2], clip_res[3]
 
-    custom_res = classify_with_custom_model(image)
+    custom_res, _ = classify_with_custom_model(image)
     if custom_res is not None:
         return custom_res[0], custom_res[1], custom_res[2], f"Auto -> {custom_res[3]}"
     clip_res = classify_with_clip(image)
@@ -235,8 +252,7 @@ def apply_classification_to_room(
 
     return f"{dot} **{status_label}** ({pct}% • {source_used}) — um {now_str} an den Raum übermittelt"
 
-# SYSTEM 1: Stabile Bildschirmfreigabe + 30s-Erfassung im Browser (unabhängig vom Upload)
-def system1_screen_capture_component():
+def screen_capture_component():
     html_code = """
     <div style="font-family: sans-serif; padding: 6px 0;">
       <button id="s1StartBtn" style="
@@ -260,7 +276,7 @@ def system1_screen_capture_component():
         font-weight: 700;
         cursor: pointer;
       ">⏹️ Freigabe beenden</button>
-      <div id="s1Status" style="margin-top: 10px; font-size: 14px; color: #2D3748;">
+      <div id="s1Status" style="margin-top: 10px; font-size: 14px; color: #1A202C;">
         Kein Bildschirm geteilt – es werden keine Checks gesendet.
       </div>
     </div>
@@ -424,8 +440,7 @@ def system1_screen_capture_component():
     """
     components.html(html_code, height=130)
 
-# SYSTEM 2: Entkoppelte Upload- & Abgleich-Brücke (liest cap.latestImage und speist den Uploader)
-def system2_upload_bridge_component(auto_sync_enabled: bool = True):
+def upload_bridge_component(auto_sync_enabled: bool = True):
     auto_js = "true" if auto_sync_enabled else "false"
     html_code = f"""
     <script>
@@ -469,14 +484,12 @@ def system2_upload_bridge_component(auto_sync_enabled: bool = True):
           }}
         }}
 
-        function clickSyncButtonIfNeeded() {{
+        function triggerAutoRefreshIfNeeded() {{
           if (!AUTO_SYNC) return;
           try {{
-            const buttons = Array.from(parentDoc.querySelectorAll("button"));
-            const syncBtn = buttons.find(b => b.innerText && b.innerText.includes("Status abgleichen"));
-            if (syncBtn) {{
-              syncBtn.click();
-            }}
+            const url = new URL(window.parent.location.href);
+            url.searchParams.set("cw_sync", String(Date.now()));
+            window.parent.history.replaceState({{}}, "", url.toString());
           }} catch (e) {{}}
         }}
 
@@ -490,7 +503,7 @@ def system2_upload_bridge_component(auto_sync_enabled: bool = True):
           const pushed = pushFrameToFileUploader(cap);
           if (pushed) {{
             bw.lastSeenMarker = marker;
-            setTimeout(clickSyncButtonIfNeeded, 250);
+            setTimeout(triggerAutoRefreshIfNeeded, 250);
           }}
         }}
 
@@ -729,16 +742,10 @@ elif st.session_state.page == "student_join":
 
             with st.container(border=True):
                 auto_sync_enabled = st.checkbox("Auto-Abgleich alle 30s aktiv", value=True, key="auto_poll_30s")
-                system1_screen_capture_component()
+                screen_capture_component()
 
                 share_badge = "🖥️ Bildschirm geteilt" if st.session_state.screen_sharing_active else "Kein Bildschirm geteilt"
                 st.success(f"Verbunden mit Raum **{r_code}** als **{s_name}** — **{share_badge}**")
-                st.markdown("#### 🖥️ System 1: Bildschirmfreigabe (30s-Takt)")
-                st.caption("Erfasst alle 30 Sekunden einen Screenshot. Die Übertragung bleibt aktiv, bis du sie beendest.")
-
-                if st.button("🔄 Status abgleichen", key="sync_student_now"):
-                    if r_code in shared_rooms and s_name in shared_rooms[r_code]:
-                        shared_rooms[r_code][s_name]["screen_shared"] = st.session_state.screen_sharing_active
 
                 if not st.session_state.screen_sharing_active:
                     st.warning("Kein Bildschirm geteilt – es werden keine automatischen Screenshots gesendet.")
@@ -748,7 +755,7 @@ elif st.session_state.page == "student_join":
             st.markdown("<br>", unsafe_allow_html=True)
 
             with st.container(border=True):
-                st.markdown("#### 📎 System 2: Upload & KI-Klassifizierung")
+                st.markdown("#### Upload & KI-Klassifizierung")
                 st.caption("Übernimmt automatisch erfasste Screenshots alle 30 Sekunden (oder manuell hochgeladene Bilder) und klassifiziert sie.")
 
                 uploaded_img_file = st.file_uploader(
@@ -757,7 +764,7 @@ elif st.session_state.page == "student_join":
                     key="student_screen_upload"
                 )
 
-                system2_upload_bridge_component(auto_sync_enabled=auto_sync_enabled)
+                upload_bridge_component(auto_sync_enabled=auto_sync_enabled)
 
                 if uploaded_img_file is not None:
                     file_signature = f"{uploaded_img_file.name}_{uploaded_img_file.size}"
@@ -1011,6 +1018,7 @@ elif st.session_state.page == "teacher_settings":
     
     has_h5 = os.path.exists("keras_model.h5")
     has_labels = os.path.exists("labels.txt")
+    _, _, tm_status_msg = load_custom_tm_model()
 
     with st.container(border=True):
         st.markdown("#### 👤 Profil & Account")
@@ -1024,6 +1032,7 @@ elif st.session_state.page == "teacher_settings":
         st.write("**Standard-KI-Modell:** Hugging Face CLIP (`openai/clip-vit-base-patch32`)")
         st.write(f"**Eigenes Modell (`keras_model.h5`):** {'Gefunden ✅' if has_h5 else 'Nicht im Ordner gefunden (Fallback auf CLIP)'}")
         st.write(f"**Label-Datei (`labels.txt`):** {'Gefunden ✅' if has_labels else 'Nicht im Ordner gefunden'}")
+        st.caption(f"Modell-Diagnose: {tm_status_msg}")
         st.markdown("---")
         st.markdown("**Geräte-Verwaltung:**")
         st.checkbox("Schülermodus automatisch erzwingen", value=True)
