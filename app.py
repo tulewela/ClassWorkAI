@@ -222,7 +222,8 @@ def _extract_dense_weights_from_h5(model_path: str, num_classes: int):
     except Exception:
         return None
 
-    found_weights = []
+    exact_matches = []
+    any_2d_matches = []
     try:
         with h5py.File(model_path, "r") as f:
             def visitor(name, obj):
@@ -239,13 +240,17 @@ def _extract_dense_weights_from_h5(model_path: str, num_classes: int):
                                         kernel = np.asarray(dset)
                                     elif "bias" in low_d:
                                         bias = np.asarray(dset)
-                            if kernel is not None and kernel.ndim == 2 and kernel.shape[1] == num_classes:
-                                found_weights.append((kernel, bias))
+                            if kernel is not None and kernel.ndim == 2:
+                                any_2d_matches.append((kernel, bias))
+                                if kernel.shape[1] == num_classes:
+                                    exact_matches.append((kernel, bias))
             f.visititems(visitor)
     except Exception:
         return None
 
-    return found_weights[-1] if found_weights else None
+    if exact_matches:
+        return exact_matches[-1]
+    return any_2d_matches[-1] if any_2d_matches else None
 
 def _rebuild_tm_model_and_load_weights(model_path: str, num_classes: int):
     if keras_base_module is None or num_classes < 1:
@@ -278,16 +283,18 @@ def _rebuild_tm_model_and_load_weights(model_path: str, num_classes: int):
     dense_pair = _extract_dense_weights_from_h5(model_path, num_classes)
     if dense_pair is not None:
         kernel, bias = dense_pair
-        try:
-            if bias is not None and bias.shape[0] == num_classes:
-                head_dense.set_weights([kernel, bias])
-            else:
-                head_dense.set_weights([kernel, np.zeros((num_classes,), dtype=np.float32)])
-            return rebuilt, "OK (MobileNetV2 + Dense-Kopf aus .h5 übernommen)"
-        except Exception:
-            pass
+        expected_in = head_dense.input_shape[-1]
+        if kernel.shape == (expected_in, num_classes):
+            try:
+                if bias is not None and bias.shape[0] == num_classes:
+                    head_dense.set_weights([kernel, bias])
+                else:
+                    head_dense.set_weights([kernel, np.zeros((num_classes,), dtype=np.float32)])
+                return rebuilt, "OK (MobileNetV2 + Dense-Kopf direkt aus .h5 geladen)"
+            except Exception:
+                pass
 
-    return rebuilt, "OK (Gewichte per by_name/skip_mismatch geladen)"
+    return rebuilt, "OK (MobileNetV2-Gewichte geladen – Hinweis: Dense-Form weicht ab, Unsicher-Filter aktiv)"
 
 def _parse_labels_file(labels_path: str):
     with open(labels_path, "r", encoding="utf-8") as f:
@@ -301,8 +308,13 @@ def _parse_labels_file(labels_path: str):
             labels.append(line)
     return labels
 
+def _get_model_cache_version(model_path="keras_model.h5", labels_path="labels.txt"):
+    m_time = os.path.getmtime(model_path) if os.path.exists(model_path) else 0
+    l_time = os.path.getmtime(labels_path) if os.path.exists(labels_path) else 0
+    return f"v3_{m_time}_{l_time}"
+
 @st.cache_resource
-def load_custom_tm_model(model_path="keras_model.h5", labels_path="labels.txt"):
+def _load_custom_tm_model_cached(model_path: str, labels_path: str, cache_version: str):
     if not TF_AVAILABLE or tf_load_model is None:
         return None, [], "TensorFlow/tf_keras nicht installiert"
     if not os.path.exists(model_path):
@@ -343,6 +355,13 @@ def load_custom_tm_model(model_path="keras_model.h5", labels_path="labels.txt"):
     finally:
         for cls, method_name, orig in restores:
             setattr(cls, method_name, orig)
+
+def load_custom_tm_model(model_path="keras_model.h5", labels_path="labels.txt"):
+    return _load_custom_tm_model_cached(
+        model_path,
+        labels_path,
+        _get_model_cache_version(model_path, labels_path)
+    )
 
 def map_label_to_status(raw_label: str):
     low = raw_label.lower()
