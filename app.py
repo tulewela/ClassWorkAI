@@ -1,21 +1,35 @@
+import os
+import importlib.util
+
+# FIX: Falls tf_keras installiert ist, muss TensorFlow es VOR dem ersten Import nutzen.
+# Keras 3 (Standard ab TensorFlow 2.16) lädt Teachable-Machine-.h5-Dateien fehlerhaft.
+if importlib.util.find_spec("tf_keras") is not None:
+    os.environ.setdefault("TF_USE_LEGACY_KERAS", "1")
+
 import streamlit as st
 import streamlit.components.v1 as components
 import random
-import os
 import io
-from datetime import datetime, timedelta
+import json
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 import numpy as np
 from PIL import Image
 from transformers import pipeline
 
-BERLIN_TZ = ZoneInfo("Europe/Berlin")
+# FIX: ZoneInfo kann ohne tzdata (z.B. unter Windows) beim Start abstürzen
+try:
+    BERLIN_TZ = ZoneInfo("Europe/Berlin")
+except Exception:
+    BERLIN_TZ = None
 
 def now_berlin() -> datetime:
-    try:
-        return datetime.now(BERLIN_TZ)
-    except Exception:
-        return datetime.utcnow() + timedelta(hours=1)
+    if BERLIN_TZ is not None:
+        try:
+            return datetime.now(BERLIN_TZ)
+        except Exception:
+            pass
+    return datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(hours=1)
 
 TF_AVAILABLE = False
 tf_load_model = None
@@ -159,6 +173,20 @@ def render_logo(width=80):
     else:
         st.markdown("<h3 style='margin:0;'>Logo fehlt (ClassWorkAILogo.png hochladen)</h3>", unsafe_allow_html=True)
 
+def show_image_full_width(img, caption):
+    # FIX: use_column_width ist in neueren Streamlit-Versionen veraltet/entfernt
+    try:
+        st.image(img, caption=caption, width="stretch")
+        return
+    except Exception:
+        pass
+    try:
+        st.image(img, caption=caption, use_container_width=True)
+        return
+    except Exception:
+        pass
+    st.image(img, caption=caption, use_column_width=True)
+
 @st.cache_resource
 def load_ai_classifier():
     return pipeline(
@@ -216,85 +244,202 @@ def _wrap_call_and_dunder_call(cls):
 
     return restores
 
-def _extract_dense_weights_from_h5(model_path: str, num_classes: int):
-    try:
-        import h5py
-    except Exception:
-        return None
+# ---------------------------------------------------------------------------
+# FIX: Robuster Nachbau des Teachable-Machine-Modells (funktioniert mit Keras 2 UND Keras 3).
+# Teachable Machine exportiert: MobileNetV2 (alpha 0.35, 7x7x1280) -> GlobalAveragePooling2D
+# -> Dense(100, relu) -> Dense(Klassen, softmax, ohne Bias). Die Gewichte werden direkt
+# per Layer-Name aus der .h5-Datei gelesen.
+# ---------------------------------------------------------------------------
 
-    exact_matches = []
-    any_2d_matches = []
-    try:
-        with h5py.File(model_path, "r") as f:
-            def visitor(name, obj):
-                if isinstance(obj, h5py.Group):
-                    for k in obj.keys():
-                        grp = obj[k]
-                        if isinstance(grp, h5py.Group):
-                            kernel = None
-                            bias = None
-                            for dname, dset in grp.items():
-                                if isinstance(dset, h5py.Dataset):
-                                    low_d = dname.lower()
-                                    if "kernel" in low_d:
-                                        kernel = np.asarray(dset)
-                                    elif "bias" in low_d:
-                                        bias = np.asarray(dset)
-                            if kernel is not None and kernel.ndim == 2:
-                                any_2d_matches.append((kernel, bias))
-                                if kernel.shape[1] == num_classes:
-                                    exact_matches.append((kernel, bias))
-            f.visititems(visitor)
-    except Exception:
-        return None
+def _decode_h5_str(value):
+    if isinstance(value, bytes):
+        return value.decode("utf-8")
+    return str(value)
 
-    if exact_matches:
-        return exact_matches[-1]
-    return any_2d_matches[-1] if any_2d_matches else None
+def _collect_dense_configs(cfg, out):
+    if isinstance(cfg, dict):
+        if cfg.get("class_name") == "Dense" and isinstance(cfg.get("config"), dict):
+            out.append(cfg["config"])
+        for v in cfg.values():
+            _collect_dense_configs(v, out)
+    elif isinstance(cfg, list):
+        for v in cfg:
+            _collect_dense_configs(v, out)
+
+def _read_tm_h5(model_path: str):
+    import h5py
+    layer_weights = {}
+    dense_configs = []
+    raw_cfg = None
+    with h5py.File(model_path, "r") as f:
+        root = f["model_weights"] if "model_weights" in f else f
+        weight_groups = []
+
+        def visitor(name, obj):
+            if isinstance(obj, h5py.Group) and "weight_names" in obj.attrs:
+                weight_groups.append(obj)
+
+        root.visititems(visitor)
+        for grp in weight_groups:
+            for raw_name in grp.attrs["weight_names"]:
+                w_name = _decode_h5_str(raw_name)
+                if w_name not in grp:
+                    continue
+                dset = grp[w_name]
+                if not isinstance(dset, h5py.Dataset):
+                    continue
+                parts = w_name.split("/")
+                layer_name = parts[-2] if len(parts) >= 2 else grp.name.split("/")[-1]
+                var_name = parts[-1].split(":")[0]
+                entries = layer_weights.setdefault(layer_name, [])
+                if any(v == var_name for v, _ in entries):
+                    continue
+                entries.append((var_name, np.asarray(dset)))
+        raw_cfg = f.attrs.get("model_config")
+
+    if raw_cfg is not None:
+        try:
+            _collect_dense_configs(json.loads(_decode_h5_str(raw_cfg)), dense_configs)
+        except Exception:
+            pass
+    return layer_weights, dense_configs
+
+def _iter_leaf_layers(model):
+    for layer in getattr(model, "layers", []):
+        sub = getattr(layer, "layers", None)
+        if isinstance(sub, list) and sub:
+            yield from _iter_leaf_layers(layer)
+        else:
+            yield layer
+
+_WEIGHT_NAME_ALIASES = {"depthwise_kernel": "kernel", "kernel": "depthwise_kernel"}
+
+def _match_weights_for_layer(layer, targets, entries):
+    if not entries or len(entries) != len(targets):
+        return None
+    by_name = {v: a for v, a in entries}
+    result = []
+    for w, t in zip(layer.weights, targets):
+        short = w.name.split("/")[-1].split(":")[0]
+        arr = by_name.get(short)
+        if arr is None:
+            arr = by_name.get(_WEIGHT_NAME_ALIASES.get(short, ""))
+        if arr is None or arr.shape != t.shape:
+            result = None
+            break
+        result.append(arr)
+    if result is not None:
+        return result
+    if all(a.shape == t.shape for (_, a), t in zip(entries, targets)):
+        return [a for _, a in entries]
+    return None
+
+def _assign_layer_weights(layers, layer_weights):
+    matched = 0
+    total = 0
+    for layer in layers:
+        targets = layer.get_weights()
+        if not targets:
+            continue
+        total += 1
+        arrays = _match_weights_for_layer(layer, targets, layer_weights.get(layer.name))
+        if arrays is not None:
+            try:
+                layer.set_weights(arrays)
+                matched += 1
+            except Exception:
+                pass
+    return matched, total
 
 def _rebuild_tm_model_and_load_weights(model_path: str, num_classes: int):
-    if keras_base_module is None or num_classes < 1:
-        return None, ""
+    if keras_base_module is None:
+        return None, "Keras nicht verfügbar"
     layers_mod = keras_base_module.layers
     models_mod = keras_base_module.models
     apps_mod = getattr(keras_base_module, "applications", None)
     if apps_mod is None:
-        return None, ""
+        return None, "keras.applications nicht verfügbar"
 
-    base_model = apps_mod.MobileNetV2(
-        input_shape=(224, 224, 3),
-        alpha=1.0,
-        include_top=False,
-        weights=None
-    )
+    layer_weights, dense_configs = _read_tm_h5(model_path)
+    if not layer_weights:
+        return None, "keine Gewichte in der .h5-Datei gefunden"
+
+    def kernel_of(name):
+        for v, a in layer_weights.get(name, []):
+            if v == "kernel" and a.ndim == 2:
+                return a
+        return None
+
+    dense_names = [n for n in layer_weights if kernel_of(n) is not None]
+    if not dense_names:
+        return None, "kein Dense-Kopf in der .h5-Datei gefunden"
+
+    backbone = None
+    used_alpha = None
+    best = (0, 0)
+    for alpha in (0.35, 0.5, 0.75, 1.0, 1.3, 1.4):
+        try:
+            candidate = apps_mod.MobileNetV2(
+                input_shape=(224, 224, 3),
+                alpha=alpha,
+                include_top=False,
+                weights=None
+            )
+        except Exception:
+            continue
+        matched, total = _assign_layer_weights(_iter_leaf_layers(candidate), layer_weights)
+        if total and matched == total:
+            backbone = candidate
+            used_alpha = alpha
+            break
+        if matched > best[0]:
+            best = (matched, total)
+
+    if backbone is None:
+        return None, f"MobileNetV2-Backbone passt nicht zu den Gewichten (beste Übereinstimmung: {best[0]}/{best[1]} Layer)"
+
+    feat_dim = int(backbone.output.shape[-1])
+    ordered = []
+    remaining = list(dense_names)
+    cur_in = feat_dim
+    while remaining:
+        nxt = next((n for n in remaining if kernel_of(n).shape[0] == cur_in), None)
+        if nxt is None:
+            break
+        ordered.append(nxt)
+        remaining.remove(nxt)
+        cur_in = int(kernel_of(nxt).shape[1])
+    if not ordered:
+        return None, f"Dense-Kopf passt nicht zur Backbone-Ausgabe ({feat_dim})"
+
+    cfg_by_name = {c.get("name"): c for c in dense_configs if isinstance(c, dict)}
     inputs = layers_mod.Input(shape=(224, 224, 3))
-    x = base_model(inputs, training=False)
+    x = backbone(inputs)
     x = layers_mod.GlobalAveragePooling2D()(x)
-    x = layers_mod.Dropout(0.2)(x)
-    head_dense = layers_mod.Dense(num_classes, activation="softmax")
-    outputs = head_dense(x)
-    rebuilt = models_mod.Model(inputs=inputs, outputs=outputs)
+    head_layers = []
+    for i, name in enumerate(ordered):
+        is_last = i == len(ordered) - 1
+        activation = cfg_by_name.get(name, {}).get("activation")
+        if not isinstance(activation, str) or not activation:
+            activation = "softmax" if is_last else "relu"
+        has_bias = any(v == "bias" for v, _ in layer_weights[name])
+        dense = layers_mod.Dense(
+            int(kernel_of(name).shape[1]),
+            activation=activation,
+            use_bias=has_bias,
+            name=name
+        )
+        x = dense(x)
+        head_layers.append(dense)
+    rebuilt = models_mod.Model(inputs=inputs, outputs=x)
 
-    try:
-        rebuilt.load_weights(model_path, by_name=True, skip_mismatch=True)
-    except Exception:
-        pass
+    matched, total = _assign_layer_weights(head_layers, layer_weights)
+    if matched != total:
+        return None, "Gewichte des Dense-Kopfs konnten nicht geladen werden"
 
-    dense_pair = _extract_dense_weights_from_h5(model_path, num_classes)
-    if dense_pair is not None:
-        kernel, bias = dense_pair
-        expected_in = head_dense.input_shape[-1]
-        if kernel.shape == (expected_in, num_classes):
-            try:
-                if bias is not None and bias.shape[0] == num_classes:
-                    head_dense.set_weights([kernel, bias])
-                else:
-                    head_dense.set_weights([kernel, np.zeros((num_classes,), dtype=np.float32)])
-                return rebuilt, "OK (MobileNetV2 + Dense-Kopf direkt aus .h5 geladen)"
-            except Exception:
-                pass
-
-    return rebuilt, "OK (MobileNetV2-Gewichte geladen – Hinweis: Dense-Form weicht ab, Unsicher-Filter aktiv)"
+    out_dim = int(kernel_of(ordered[-1]).shape[1])
+    hint = "" if out_dim == num_classes else f" – Achtung: Modell hat {out_dim} Klassen, labels.txt hat {num_classes}"
+    return rebuilt, f"OK (Teachable-Machine-Modell nachgebaut: MobileNetV2 α={used_alpha}, Gewichte aus .h5 geladen{hint})"
 
 def _parse_labels_file(labels_path: str):
     with open(labels_path, "r", encoding="utf-8") as f:
@@ -311,7 +456,8 @@ def _parse_labels_file(labels_path: str):
 def _get_model_cache_version(model_path="keras_model.h5", labels_path="labels.txt"):
     m_time = os.path.getmtime(model_path) if os.path.exists(model_path) else 0
     l_time = os.path.getmtime(labels_path) if os.path.exists(labels_path) else 0
-    return f"v3_{m_time}_{l_time}"
+    # FIX: Version erhöht, damit ein alter, gecachter Ladefehler verworfen wird
+    return f"v4_{m_time}_{l_time}"
 
 @st.cache_resource
 def _load_custom_tm_model_cached(model_path: str, labels_path: str, cache_version: str):
@@ -337,24 +483,36 @@ def _load_custom_tm_model_cached(model_path: str, labels_path: str, cache_versio
         getattr(keras_base_module, "models", None), "Functional", None
     )
 
+    loaded_model = None
+    load_err = None
     restores = []
     restores.extend(_wrap_call_and_dunder_call(seq_cls))
     restores.extend(_wrap_call_and_dunder_call(func_cls))
-
     try:
-        model = tf_load_model(model_path, compile=False, custom_objects=custom_objs)
-        return model, labels, "OK"
-    except Exception as load_err:
-        try:
-            rebuilt, status_msg = _rebuild_tm_model_and_load_weights(model_path, len(labels))
-            if rebuilt is not None:
-                return rebuilt, labels, status_msg
-        except Exception as rebuild_err:
-            return None, [], f"Ladefehler: {type(load_err).__name__}: {load_err} | Fallback-Rebuild: {type(rebuild_err).__name__}: {rebuild_err}"
-        return None, [], f"Ladefehler: {type(load_err).__name__}: {load_err}"
+        loaded_model = tf_load_model(model_path, compile=False, custom_objects=custom_objs)
+    except Exception as e:
+        load_err = e
     finally:
+        # FIX: Patches VOR dem Testlauf und vor dem Nachbau zurücksetzen
         for cls, method_name, orig in restores:
             setattr(cls, method_name, orig)
+
+    if loaded_model is not None:
+        try:
+            # FIX: Testlauf, damit ein "geladenes", aber kaputtes Modell erkannt wird
+            loaded_model.predict(np.zeros((1, 224, 224, 3), dtype=np.float32), verbose=0)
+            return loaded_model, labels, "OK"
+        except Exception as e:
+            load_err = e
+
+    load_err_text = f"{type(load_err).__name__}: {load_err}" if load_err is not None else "unbekannt"
+    try:
+        rebuilt, status_msg = _rebuild_tm_model_and_load_weights(model_path, len(labels))
+    except Exception as rebuild_err:
+        return None, [], f"Ladefehler: {load_err_text} | Fallback-Rebuild: {type(rebuild_err).__name__}: {rebuild_err}"
+    if rebuilt is not None:
+        return rebuilt, labels, status_msg
+    return None, [], f"Ladefehler: {load_err_text} | Fallback-Rebuild: {status_msg}"
 
 def load_custom_tm_model(model_path="keras_model.h5", labels_path="labels.txt"):
     return _load_custom_tm_model_cached(
@@ -433,10 +591,11 @@ def classify_student_screen(image: Image.Image, model_mode: str = "auto"):
         clip_res = classify_with_clip(image)
         return clip_res[0], clip_res[1], clip_res[2], clip_res[3]
 
+    # FIX: "Automatisch" wählt jetzt wie im Dashboard beschrieben das Ergebnis mit der höheren Prozentzahl
     custom_res, _ = classify_with_custom_model(image)
-    if custom_res is not None:
-        return custom_res[0], custom_res[1], custom_res[2], f"Auto -> {custom_res[3]}"
     clip_res = classify_with_clip(image)
+    if custom_res is not None and custom_res[2] >= clip_res[2]:
+        return custom_res[0], custom_res[1], custom_res[2], f"Auto -> {custom_res[3]}"
     return clip_res[0], clip_res[1], clip_res[2], "Auto -> CLIP"
 
 def apply_classification_to_room(
@@ -709,6 +868,8 @@ def upload_bridge_component(auto_sync_enabled: bool = True):
         }}
 
         function checkNewSnapshot() {{
+          // FIX: Checkbox "Auto-Abgleich" hatte keine Wirkung – Screenshots wurden immer übertragen
+          if (!AUTO_SYNC) return;
           const cap = window.parent.__cwScreenCapture;
           if (!cap || !cap.active || !cap.latestImage || !cap.tick) return;
 
@@ -744,6 +905,14 @@ def get_room_settings():
     return {}
 
 room_settings = get_room_settings()
+
+# FIX: Merkt sich geschlossene Räume und rausgeworfene Schüler, damit diese nicht
+# über die URL-Parameter automatisch wieder angelegt werden
+@st.cache_resource
+def get_removed_registry():
+    return {"closed_rooms": set(), "kicked": set()}
+
+removed_registry = get_removed_registry()
 
 def ensure_room_exists(r_code: str):
     if r_code not in shared_rooms:
@@ -783,21 +952,39 @@ query_params = st.query_params
 if "student" in query_params and "room" in query_params:
     s_name = query_params["student"]
     r_code = query_params["room"]
-    st.session_state.page = "student_join"
-    st.session_state.student_joined_room = r_code
-    st.session_state.student_joined_name = s_name
-    st.query_params["nav"] = "student_join"
-    ensure_room_exists(r_code)
-    if s_name not in shared_rooms[r_code]:
-        shared_rooms[r_code][s_name] = {
-            "status": "green",
-            "status_text": "Unterrichtsrelevant",
-            "screen_shared": False,
-            "last_update": "Wieder verbunden",
-            "history": [
-                (now_berlin().strftime("%H:%M:%S"), "green", "Unterrichtsrelevant", "Sitzung wiederhergestellt")
-            ]
-        }
+    was_removed = (
+        r_code in removed_registry["closed_rooms"]
+        or (r_code, s_name) in removed_registry["kicked"]
+    )
+    if was_removed:
+        # FIX: Rausgeworfene Schüler / geschlossene Räume nicht wiederherstellen
+        st.session_state.page = "student_join"
+        st.session_state.student_joined_room = None
+        st.session_state.student_joined_name = None
+        st.session_state.last_uploaded_file_id = None
+        st.session_state.screen_sharing_active = False
+        st.session_state.last_student_feedback = None
+        st.session_state.last_upload_feedback = None
+        st.session_state.last_snapshot_img = None
+        del st.query_params["student"]
+        del st.query_params["room"]
+        st.query_params["nav"] = "student_join"
+    else:
+        st.session_state.page = "student_join"
+        st.session_state.student_joined_room = r_code
+        st.session_state.student_joined_name = s_name
+        st.query_params["nav"] = "student_join"
+        ensure_room_exists(r_code)
+        if s_name not in shared_rooms[r_code]:
+            shared_rooms[r_code][s_name] = {
+                "status": "green",
+                "status_text": "Unterrichtsrelevant",
+                "screen_shared": False,
+                "last_update": "Wieder verbunden",
+                "history": [
+                    (now_berlin().strftime("%H:%M:%S"), "green", "Unterrichtsrelevant", "Sitzung wiederhergestellt")
+                ]
+            }
 else:
     if "nav" in query_params:
         st.session_state.page = query_params["nav"]
@@ -811,6 +998,7 @@ if "action" in query_params and query_params["action"] == "host":
         new_code = str(random.randint(100000, 999999))
         while new_code in shared_rooms:
             new_code = str(random.randint(100000, 999999))
+        removed_registry["closed_rooms"].discard(new_code)
         ensure_room_exists(new_code)
         st.session_state.teacher_room_code = new_code
     st.session_state.confirm_close = False
@@ -921,6 +1109,7 @@ elif st.session_state.page == "student_join":
                     if user_code in shared_rooms:
                         if clean_name:
                             ensure_room_exists(user_code)
+                            removed_registry["kicked"].discard((user_code, clean_name))
                             now_str = now_berlin().strftime("%H:%M:%S")
                             if clean_name not in shared_rooms[user_code]:
                                 shared_rooms[user_code][clean_name] = {
@@ -1009,10 +1198,9 @@ elif st.session_state.page == "student_join":
                     st.success(f"Aktuelle Statusmeldung: {st.session_state.last_upload_feedback}")
 
                 if st.session_state.last_snapshot_img is not None:
-                    st.image(
+                    show_image_full_width(
                         st.session_state.last_snapshot_img,
-                        caption="Zuletzt analysierter Screenshot",
-                        use_column_width=True
+                        "Zuletzt analysierter Screenshot"
                     )
 
         st.markdown("<br>", unsafe_allow_html=True)
@@ -1023,6 +1211,7 @@ elif st.session_state.page == "teacher_dashboard":
         new_code = str(random.randint(100000, 999999))
         while new_code in shared_rooms:
             new_code = str(random.randint(100000, 999999))
+        removed_registry["closed_rooms"].discard(new_code)
         ensure_room_exists(new_code)
         st.session_state.teacher_room_code = new_code
 
@@ -1079,6 +1268,7 @@ elif st.session_state.page == "teacher_dashboard":
             c_ja, c_nein, _ = st.columns([1, 1, 3])
             with c_ja:
                 if st.button("Ja", key="yes_close"):
+                    removed_registry["closed_rooms"].add(display_code)
                     if display_code in shared_rooms:
                         del shared_rooms[display_code]
                     if display_code in room_settings:
@@ -1165,6 +1355,7 @@ elif st.session_state.page == "teacher_dashboard":
                 dk_ja, dk_nein, _ = st.columns([1, 1, 3])
                 with dk_ja:
                     if st.button("Ja, rauswerfen", key="dash_yes_kick"):
+                        removed_registry["kicked"].add((display_code, target_student))
                         if display_code in shared_rooms and target_student in shared_rooms[display_code]:
                             del shared_rooms[display_code][target_student]
                         st.session_state.confirm_kick_dash = False
